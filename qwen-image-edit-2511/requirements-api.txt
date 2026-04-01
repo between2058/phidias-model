@@ -12,6 +12,7 @@ git+https://github.com/huggingface/diffusers.git@973a077c6a4e7e7a7ea61a84bedd29a
 # ── Model runtime ─────────────────────────────────────────────────────────────
 transformers
 accelerate
+peft
 safetensors
 sentencepiece
 dashscope

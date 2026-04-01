@@ -8,6 +8,11 @@ version: "3.8"
 #   2. reconviagen       (port 52069) — 3D reconstruction
 #   3. p3sam             (port 5001)  — 3D mesh segmentation
 #
+# Entry point: all external traffic goes through nginx (rate limiter).
+# AI service ports are NOT exposed to the host directly.
+# To bypass nginx for debugging: temporarily add "127.0.0.1:{PORT}:{PORT}"
+# to the target service's ports section.
+#
 # Quick start:
 #   cp .env.example .env
 #   $EDITOR .env                    # set paths for THIS machine
@@ -26,13 +31,61 @@ version: "3.8"
 # Check GPU inside a container:
 #   docker compose exec qwen-image-api nvidia-smi
 #
-# Swagger UI:
+# Swagger UI (via nginx):
 #   http://localhost:8190/docs   (Qwen Image)
 #   http://localhost:52069/docs  (ReconViaGen)
 #   http://localhost:5001/docs   (P3-SAM)
 # =============================================================================
 
+networks:
+  gpu-api-net:
+    driver: bridge
+
 services:
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Nginx — Rate limiter & reverse proxy (entry point for all AI services)
+  #
+  # Implements leaky bucket rate limiting (3r/m per IP, per service).
+  # proxy_next_upstream is OFF to ensure FastAPI 503 (VRAM exhausted) reaches
+  # the client directly without Nginx retrying another upstream.
+  # ─────────────────────────────────────────────────────────────────────────────
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: gpu-api-nginx
+    ports:
+      - "${QWEN_PORT:-8190}:8190"
+      - "${RECONVIAGEN_PORT:-52069}:52069"
+      - "${P3SAM_PORT:-5001}:5001"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - gpu-api-net
+    restart: unless-stopped
+    depends_on:
+      - qwen-image-api
+      - reconviagen
+      - p3sam
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # Autoheal sidecar — restarts containers that become unhealthy
+  #
+  # Equivalent to K8s livenessProbe for Docker Compose deployments.
+  # Watches containers with label "autoheal=true" and calls docker restart
+  # when their healthcheck reports unhealthy.
+  # ─────────────────────────────────────────────────────────────────────────────
+  autoheal:
+    image: willfarrell/autoheal:latest
+    container_name: autoheal
+    environment:
+      - AUTOHEAL_CONTAINER_LABEL=autoheal       # watch containers with this label
+      - AUTOHEAL_INTERVAL=30                    # check every 30s
+      - AUTOHEAL_START_PERIOD=180               # 3 min grace period for model loading
+      - AUTOHEAL_DEFAULT_STOP_TIMEOUT=30        # wait 30s before force-killing
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+
   # ─────────────────────────────────────────────────────────────────────────────
   # 1. Qwen Image API — Text2Img / Image Editing
   # ─────────────────────────────────────────────────────────────────────────────
@@ -49,8 +102,10 @@ services:
 
     container_name: qwen-image-api
 
-    ports:
-      - "${QWEN_PORT:-8190}:8190"
+    # Ports are NOT exposed to host — traffic goes through nginx.
+    # Uncomment below for direct debug access:
+    # ports:
+    #   - "127.0.0.1:8190:8190"
 
     volumes:
       - ${HF_CACHE_HOST_PATH}:/hf_cache:rw
@@ -69,7 +124,19 @@ services:
               device_ids: ["${QWEN_GPU_ID:-0}"]
               capabilities: [gpu]
 
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8190/health', timeout=5)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s    # allow time for model weights to load
+
+    labels:
+      autoheal: "true"
+
     shm_size: "8gb"
+    networks:
+      - gpu-api-net
     restart: unless-stopped
 
   # ─────────────────────────────────────────────────────────────────────────────
@@ -88,8 +155,10 @@ services:
 
     container_name: reconviagen-api
 
-    ports:
-      - "${RECONVIAGEN_PORT:-52069}:52069"
+    # Ports are NOT exposed to host — traffic goes through nginx.
+    # Uncomment below for direct debug access:
+    # ports:
+    #   - "127.0.0.1:52069:52069"
 
     volumes:
       - ${HF_CACHE_HOST_PATH}:/app/hf_cache:rw
@@ -109,7 +178,19 @@ services:
               device_ids: ["${RECONVIAGEN_GPU_ID:-0}"]
               capabilities: [gpu]
 
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:52069/health', timeout=5)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+    labels:
+      autoheal: "true"
+
     shm_size: "8gb"
+    networks:
+      - gpu-api-net
     restart: unless-stopped
 
   # ─────────────────────────────────────────────────────────────────────────────
@@ -130,8 +211,10 @@ services:
 
     container_name: p3sam-api
 
-    ports:
-      - "${P3SAM_PORT:-5001}:5001"
+    # Ports are NOT exposed to host — traffic goes through nginx.
+    # Uncomment below for direct debug access:
+    # ports:
+    #   - "127.0.0.1:5001:5001"
 
     volumes:
       - ${HF_CACHE_HOST_PATH}:/root/.cache/huggingface:rw
@@ -151,5 +234,17 @@ services:
               count: all
               capabilities: [gpu]
 
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:5001/health', timeout=5)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+    labels:
+      autoheal: "true"
+
     shm_size: "8gb"
+    networks:
+      - gpu-api-net
     restart: unless-stopped
