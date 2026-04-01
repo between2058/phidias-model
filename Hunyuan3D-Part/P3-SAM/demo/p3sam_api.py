@@ -1,0 +1,669 @@
+
+# import os
+# import shutil
+# import tempfile
+# import uuid
+# import trimesh
+# from fastapi import FastAPI, File, UploadFile, HTTPException
+# from fastapi.responses import FileResponse
+# from fastapi.middleware.cors import CORSMiddleware
+# import uvicorn
+# import argparse
+
+# import traceback 
+
+# # Import AutoMask from the provided script
+# try:
+#     from auto_mask import AutoMask
+# except ImportError as e:
+#     print(f"Warning: Could not import AutoMask. Dependencies might be missing. Error: {e}")
+#     AutoMask = None
+
+# app = FastAPI()
+
+# # CORS configuration
+# app.add_middleware(
+#     CORSMiddleware,
+#     allow_origins=["*"],
+#     allow_methods=["*"],
+#     allow_headers=["*"],
+# )
+
+# # Configuration
+# OUTPUT_DIR = tempfile.mkdtemp()
+# OS_SEPARATOR = os.sep
+
+# # Global model instance
+# auto_mask_model = None
+
+# @app.on_event("startup")
+# async def load_model():
+#     global auto_mask_model
+#     if AutoMask is None:
+#         print("❌ AutoMask class not available. Service will not function correctly.")
+#         return
+
+#     # Check for checkpoint
+#     # ckpt_path = os.getenv("P3SAM_CHECKPOINT", "weights/last.ckpt")
+#     ckpt_path=None
+#     # if not os.path.exists(ckpt_path):
+#     #     print(f"⚠️ Checkpoint not found at {ckpt_path}. Model loading might fail.")
+#         # We allow startup even if model fails, but requests will error
+    
+#     try:
+#         # Initialize AutoMask
+#         # Note: AutoMask __init__ expects ckpt_path
+#         # We assume defaults for other params as per auto_mask.py logic
+#         print(f"Loading P3SAM model from {ckpt_path}...")
+#         auto_mask_model = AutoMask(
+#             ckpt_path=ckpt_path,
+#             point_num=100000,
+#             prompt_num=400,
+#             threshold=0.95,
+#             post_process=True
+#         )
+#         print("✅ P3SAM model loaded successfully.")
+#     except Exception as e:
+#         # print(f"❌ Failed to load P3SAM model: {e}")
+#         print(f"❌ Failed to load P3SAM model. 真正的錯誤如下：")
+#         print(f"Error Type: {type(e).__name__}")
+#         print(f"Error Message: {e}")
+#         traceback.print_exc()  # 這行最重要，它會印出哪一行掛掉
+
+# @app.post("/segment")
+# async def segment_3d(file: UploadFile = File(...)):
+#     """
+#     Accepts a .glb/.ply/.obj file, runs P3-SAM segmentation, 
+#     and returns a .glb file (scene with segmented parts).
+#     """
+#     if auto_mask_model is None:
+#         raise HTTPException(status_code=503, detail="Segmentation model is not loaded.")
+
+#     request_id = str(uuid.uuid4())
+#     job_dir = os.path.join(OUTPUT_DIR, request_id)
+#     os.makedirs(job_dir, exist_ok=True)
+
+#     input_filename = file.filename or "input.glb"
+#     input_path = os.path.join(job_dir, input_filename)
+#     output_glb_path = os.path.join(job_dir, "segmented_output_parts.glb")
+
+#     try:
+#         # Save uploaded file
+#         with open(input_path, "wb") as buffer:
+#             shutil.copyfileobj(file.file, buffer)
+        
+#         # Load mesh using trimesh
+#         # auto_mask.py expects a trimesh object
+#         print("✅ Model loaded.")
+#         mesh = trimesh.load(input_path, force='mesh')
+
+#         # Run prediction
+#         # predict_aabb returns aabb, face_ids, mesh
+#         # It also saves files to save_path if provided
+#         print("✅ P3SAM model Start do segmentation.")
+#         await run_in_threadpool(
+#             auto_mask_model.predict_aabb,
+#             mesh,
+#             save_path=job_dir,
+#             save_mid_res=False, # Don't flood with debug files
+#             show_info=True,
+#             clean_mesh_flag=True
+#         )
+#         print("✅ Segmentation Done")
+
+#         # auto_mask.py logic (lines 1341-1350 in the provided file) 
+#         # exports "auto_mask_mesh_final_parts.glb" if save_path is present.
+#         # Let's verify if that file exists, or the output_path logic in the script.
+#         # Looking at auto_mask.py:
+#         # parts_scene_path = os.path.join(save_path, "auto_mask_mesh_final_parts.glb")
+        
+#         expected_output = os.path.join(job_dir, "auto_mask_mesh_final_parts.glb")
+        
+#         if not os.path.exists(expected_output):
+#             # Fallback: maybe it saved as something else or we returned it?
+#             # predict_aabb returns (aabb, final_face_ids, mesh)
+#             # We could export it manually if the script didn't.
+#             # But the logic I saw in auto_mask.py had the export.
+#             raise HTTPException(status_code=500, detail="Model finished but output file was not found.")
+
+#         # Rename to generic name for download
+#         shutil.move(expected_output, output_glb_path)
+
+#         return {
+#             "segmented_glb": f"/download/{request_id}/segmented_output_parts.glb",
+#             "request_id": request_id
+#         }
+
+#     except Exception as e:
+#         print(f"Segmentation Error: {e}")
+#         raise HTTPException(status_code=500, detail=str(e))
+
+# @app.get("/download/{request_id}/{file_name}")
+# async def download_file(request_id: str, file_name: str):
+#     print("✅ Download Model")
+#     file_path = os.path.join(OUTPUT_DIR, request_id, file_name)
+#     if not os.path.exists(file_path):
+#         raise HTTPException(status_code=404, detail="File not found")
+#     return FileResponse(file_path, media_type='application/octet-stream', filename=file_name)
+
+# @app.on_event("shutdown")
+# async def cleanup():
+#     shutil.rmtree(OUTPUT_DIR, ignore_errors=True)
+
+# # Async helper to run blocking code 
+# from starlette.concurrency import run_in_threadpool
+
+# if __name__ == "__main__":
+#     uvicorn.run(app, host="0.0.0.0", port=5001)
+import os
+import random
+import shutil
+import tempfile
+import uuid
+import trimesh
+import gc  # 引入 garbage collection
+import numpy as np
+import torch # 引入 torch 以控制顯存
+import asyncio
+from typing import Any, List
+from fastapi import FastAPI, File, Form, UploadFile, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field
+import uvicorn
+import traceback
+import logging
+import logging.handlers
+import datetime
+from mesh_decimation import decimate_mesh, transfer_labels
+
+# Import AutoMask from the provided script
+try:
+    from auto_mask import AutoMask
+except ImportError as e:
+    print(f"Warning: Could not import AutoMask. Dependencies might be missing. Error: {e}")
+    AutoMask = None
+
+# ── Logging Setup ──────────────────────────────────────────────────────────────
+
+class TaipeiFormatter(logging.Formatter):
+    """Timestamps always in UTC+8 (Taiwan), independent of system timezone."""
+    _tz = datetime.timezone(datetime.timedelta(hours=8))
+
+    def formatTime(self, record, datefmt=None):
+        dt = datetime.datetime.fromtimestamp(record.created, tz=self._tz)
+        if datefmt:
+            return dt.strftime(datefmt)
+        return dt.strftime("%Y-%m-%d %H:%M:%S") + f",{int(record.msecs):03d}"
+
+
+class HealthCheckFilter(logging.Filter):
+    """Suppress uvicorn.access entries for GET /health (stops healthcheck log spam)."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "GET /health" not in record.getMessage()
+
+
+def _setup_logging() -> logging.Logger:
+    log_dir = "/app/logs"
+    os.makedirs(log_dir, exist_ok=True)
+
+    fmt = TaipeiFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+
+    def _rotating(filename: str) -> logging.handlers.TimedRotatingFileHandler:
+        h = logging.handlers.TimedRotatingFileHandler(
+            os.path.join(log_dir, filename),
+            when="midnight",
+            backupCount=14,
+            encoding="utf-8",
+        )
+        h.setFormatter(fmt)
+        return h
+
+    # app.log — business logic
+    app_log = logging.getLogger("p3sam")
+    app_log.setLevel(logging.DEBUG)
+    app_log.addHandler(_rotating("app.log"))
+
+    # access.log — HTTP requests (health-check entries filtered out)
+    access_log = logging.getLogger("uvicorn.access")
+    access_log.addFilter(HealthCheckFilter())
+    access_log.addHandler(_rotating("access.log"))
+
+    # uvicorn.log — server startup & errors
+    uvicorn_log = logging.getLogger("uvicorn.error")
+    uvicorn_log.addHandler(_rotating("uvicorn.log"))
+
+    return app_log
+
+
+logger = _setup_logging()
+
+
+def log_gpu_memory(label: str) -> None:
+    if torch.cuda.is_available():
+        allocated = torch.cuda.memory_allocated() / 1024**3
+        reserved  = torch.cuda.memory_reserved()  / 1024**3
+        logger.info(f"GPU memory [{label}]: allocated={allocated:.2f} GB  reserved={reserved:.2f} GB")
+
+# --- Response Schemas ---
+
+class HealthResponse(BaseModel):
+    status: str
+    model_available: bool = Field(description="AutoMask 是否成功 import（False 表示依賴未安裝）")
+    gpu_busy: bool = Field(description="GPU Semaphore 是否鎖定中（是否有推論正在執行）")
+    queue_size: int = Field(description="目前等待中的請求數量")
+    queue_capacity: int = Field(description="Queue 最大容量（超過回 429）")
+
+class SegmentResponse(BaseModel):
+    segmented_glb: str = Field(description="分割結果 GLB 的下載路徑，傳入 GET /download/{request_id}/{file_name}")
+    request_id: str = Field(description="此次請求的 UUID")
+    num_parts: int = Field(description="偵測到的零件數量（face label >= 0 的唯一 ID 數）")
+    texture_preserved: bool = Field(description="True=輸入有 UV texture 且已保留；False=以隨機顏色區分各 part")
+    decimation_applied: bool = Field(default=False, description="True=mesh 面數超過 max_faces 自動降面")
+    original_faces: int | None = Field(default=None, description="降面前的原始面數（未降面時為 null）")
+    decimated_faces: int | None = Field(default=None, description="降面後的面數（未降面時為 null）")
+
+app = FastAPI(title="P3-SAM 3D Segmentation API")
+
+# CORS configuration
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Configuration
+OUTPUT_DIR = tempfile.mkdtemp()
+SUPPORTED_MESH_EXTENSIONS = {'.glb', '.ply', '.obj'}
+
+# 注意：我們移除了全域變數 auto_mask_model，因為我们要每次請求都重新建立並銷毀
+
+# ---------------------------------------------------------------------------
+# GPU request queue
+#
+# p3sam previously had no concurrency control — this adds serialisation.
+# maxsize=5  → max wait ~5 min  (each inference ~60s)
+# INFERENCE_TIMEOUT < Nginx proxy_read_timeout (360s)
+# ---------------------------------------------------------------------------
+QUEUE_MAX_SIZE = 5
+INFERENCE_TIMEOUT = 330.0   # seconds; Nginx proxy_read_timeout = 360s
+
+_infer_queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX_SIZE)
+_gpu_semaphore = asyncio.Semaphore(1)
+_gpu_processing: bool = False
+
+
+async def _gpu_worker_loop() -> None:
+    """Single GPU worker: serialises all inference tasks through the Semaphore."""
+    global _gpu_processing
+    while True:
+        future, sync_fn = await _infer_queue.get()
+        async with _gpu_semaphore:
+            _gpu_processing = True
+            try:
+                result = await run_in_threadpool(sync_fn)
+                if not future.cancelled():
+                    future.set_result(result)
+            except Exception as exc:
+                if not future.cancelled():
+                    future.set_exception(exc)
+            finally:
+                _gpu_processing = False
+                _infer_queue.task_done()
+
+
+async def _submit_to_gpu_worker(sync_fn: Any) -> Any:
+    """Enqueue a synchronous inference callable and await its result.
+
+    Raises:
+        HTTPException(429): queue is full — too many pending requests.
+        HTTPException(504): inference did not finish within INFERENCE_TIMEOUT.
+    """
+    if _infer_queue.full():
+        raise HTTPException(
+            status_code=429,
+            detail={"error_code": "QUEUE_FULL", "message": "Server busy, please retry later"},
+            headers={"Retry-After": "30"},
+        )
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future = loop.create_future()
+    await _infer_queue.put((future, sync_fn))
+    try:
+        return await asyncio.wait_for(asyncio.shield(future), timeout=INFERENCE_TIMEOUT)
+    except asyncio.TimeoutError:
+        future.cancel()
+        raise HTTPException(
+            status_code=504,
+            detail={"error_code": "INFERENCE_TIMEOUT", "message": "Inference timed out"},
+        )
+
+def set_seed(seed: int):
+    """全局設定所有隨機種子，確保結果可重現"""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+
+
+def load_model_instance(
+    point_num: int = 100000,
+    prompt_num: int = 400,
+    threshold: float = 0.95,
+    post_process: bool = True,
+):
+    """
+    每次呼叫時建立一個新的模型實例
+    """
+    if AutoMask is None:
+        raise RuntimeError("AutoMask class not available.")
+
+    ckpt_path = None # Set your checkpoint path here
+
+    log_gpu_memory("before model load")
+    logger.info(f"Loading P3SAM model (point_num={point_num}, prompt_num={prompt_num}, threshold={threshold}, post_process={post_process})...")
+    model = AutoMask(
+        ckpt_path=ckpt_path,
+        point_num=point_num,
+        prompt_num=prompt_num,
+        threshold=threshold,
+        post_process=post_process,
+    )
+    log_gpu_memory("model loaded")
+    return model
+
+def classify_exception(e: Exception) -> tuple[int, str, str]:
+    """
+    將例外分類為對應的 HTTP 狀態碼、錯誤代碼與說明。
+    回傳 (status_code, error_code, human_readable_message)
+
+    HTTP status code 語義：
+      503 GPU_OOM           — GPU 記憶體不足，稍後可重試（附 Retry-After header）
+      503 MODEL_UNAVAILABLE — 模型載入失敗或依賴不可用，稍後可重試
+      507 DISK_FULL         — 磁碟空間不足，需人工介入
+      500 INFERENCE_ERROR   — 未知推論錯誤，不可自動重試
+    """
+    if isinstance(e, torch.cuda.OutOfMemoryError):
+        return 503, "GPU_OOM", "GPU out of memory. Free some VRAM and retry."
+    if isinstance(e, RuntimeError) and "out of memory" in str(e).lower():
+        return 503, "GPU_OOM", "GPU out of memory. Free some VRAM and retry."
+    if isinstance(e, RuntimeError) and (
+        "Model loading failed" in str(e) or "class not available" in str(e)
+    ):
+        return 503, "MODEL_UNAVAILABLE", str(e)
+    if isinstance(e, OSError) and getattr(e, "errno", None) == 28:
+        return 507, "DISK_FULL", "Server disk is full. Contact administrator."
+    return 500, "INFERENCE_ERROR", str(e)
+
+# Swagger 文件用的 responses 描述
+GPU_ERROR_RESPONSES = {
+    429: {
+        "description": "Queue 已滿，請稍後重試",
+        "content": {
+            "application/json": {
+                "example": {"detail": {"error_code": "QUEUE_FULL", "message": "Server busy, please retry later"}}
+            }
+        },
+    },
+    504: {
+        "description": "推論逾時",
+        "content": {
+            "application/json": {
+                "example": {"detail": {"error_code": "INFERENCE_TIMEOUT", "message": "Inference timed out"}}
+            }
+        },
+    },
+    503: {
+        "description": "GPU OOM 或模型/依賴不可用，稍後可重試（含 `Retry-After: 30` header）",
+        "content": {
+            "application/json": {
+                "examples": {
+                    "GPU_OOM": {
+                        "summary": "GPU out of memory",
+                        "value": {"detail": {"error_code": "GPU_OOM", "message": "GPU out of memory. Free some VRAM and retry."}},
+                    },
+                    "MODEL_UNAVAILABLE": {
+                        "summary": "AutoMask unavailable",
+                        "value": {"detail": {"error_code": "MODEL_UNAVAILABLE", "message": "AutoMask class not available."}},
+                    },
+                }
+            }
+        },
+    },
+    507: {
+        "description": "Server 磁碟空間不足，需人工介入",
+        "content": {
+            "application/json": {
+                "example": {"detail": {"error_code": "DISK_FULL", "message": "Server disk is full. Contact administrator."}}
+            }
+        },
+    },
+    500: {
+        "description": "未知推論錯誤，不可自動重試",
+        "content": {
+            "application/json": {
+                "example": {"detail": {"error_code": "INFERENCE_ERROR", "message": "<exception message>"}}
+            }
+        },
+    },
+}
+
+def release_model_memory(model):
+    """
+    強制釋放模型佔用的 CPU 和 GPU 記憶體。
+    即使清理過程本身發生例外也不會向上拋出，確保 finally 區塊不會二次崩潰。
+    """
+    logger.info("Cleaning up GPU memory...")
+    try:
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+        log_gpu_memory("after flush")
+        logger.info("GPU memory released.")
+    except Exception as cleanup_err:
+        logger.warning(f"GPU memory cleanup failed (non-critical): {type(cleanup_err).__name__}: {cleanup_err}")
+
+@app.on_event("startup")
+async def _start_gpu_worker():
+    asyncio.create_task(_gpu_worker_loop())
+    logger.info(f"GPU worker started (queue maxsize={QUEUE_MAX_SIZE}, timeout={INFERENCE_TIMEOUT}s)")
+
+
+@app.get("/health", response_model=HealthResponse)
+async def health_check():
+    return {
+        "status": "ok",
+        "model_available": AutoMask is not None,
+        "gpu_busy": _gpu_processing,
+        "queue_size": _infer_queue.qsize(),
+        "queue_capacity": QUEUE_MAX_SIZE,
+    }
+
+
+@app.post("/segment", response_model=SegmentResponse, responses=GPU_ERROR_RESPONSES)
+async def segment_3d(
+    file: UploadFile = File(...),
+    point_num: int = Form(100000, ge=1000, le=500000, description="點雲取樣數量，越大越精確但越慢"),
+    prompt_num: int = Form(400, ge=10, le=1000, description="分割 Prompt 數量"),
+    threshold: float = Form(0.95, ge=0.0, le=1.0, description="分割信心閾值"),
+    post_process: bool = Form(True, description="是否套用後處理"),
+    clean_mesh: bool = Form(True, description="推論前是否清理 Mesh"),
+    seed: int = Form(42, description="隨機種子，控制點雲取樣與 Prompt 選取的可重現性"),
+    prompt_bs: int = Form(32, ge=1, le=400, description="Prompt 推理 batch size，越大越快但佔用更多 VRAM"),
+    max_faces: int = Form(100000, ge=10000, le=1000000, description="面數上限，超過自動降面再分割"),
+):
+    ext = os.path.splitext(file.filename or '')[1].lower()
+    if ext not in SUPPORTED_MESH_EXTENSIONS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported file type '{ext}'. Must be one of: {sorted(SUPPORTED_MESH_EXTENSIONS)}",
+        )
+
+    model = None # 初始化變數以便 finally 區塊存取
+
+    request_id = str(uuid.uuid4())
+    job_dir = os.path.join(OUTPUT_DIR, request_id)
+    os.makedirs(job_dir, exist_ok=True)
+
+    input_filename = file.filename or "input.glb"
+    input_path = os.path.join(job_dir, input_filename)
+    output_glb_path = os.path.join(job_dir, "segmented_output_parts.glb")
+
+    try:
+        # 1. 儲存檔案 (no GPU — done outside the queue)
+        with open(input_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+        # 2. 載入 Mesh，保留完整 visual（UV / texture）
+        _loaded = trimesh.load(input_path, process=False)
+        if isinstance(_loaded, trimesh.Scene):
+            # Scene（多 submesh）→ 合併成單一 Trimesh，盡量保留 UV
+            mesh = _loaded.dump(concatenate=True)
+        else:
+            mesh = _loaded
+
+        # 偵測 UV texture
+        has_texture = isinstance(mesh.visual, trimesh.visual.texture.TextureVisuals)
+
+        # 有 texture 時強制 clean_mesh=False：
+        # auto_mask.py:775 用 trimesh.Trimesh(vertices, faces) 重建 mesh 會丟掉 UV，
+        # 必須跳過那個路徑才能在 inference 後還能做 submesh 分割並保留 UV。
+        effective_clean_mesh = clean_mesh
+        if has_texture and clean_mesh:
+            effective_clean_mesh = False
+            logger.info("Input mesh has UV texture — forcing clean_mesh=False to preserve UVs.")
+
+        # ── Decimation (if needed) ───────────────────────────────────────
+        decimation_applied = False
+        original_faces_count = None
+        decimated_faces_count = None
+        inference_mesh = mesh  # default: run on original
+
+        num_faces = mesh.faces.shape[0]
+        if num_faces > max_faces:
+            logger.info(f"Mesh has {num_faces} faces (> {max_faces}), decimating...")
+            try:
+                inference_mesh = decimate_mesh(mesh, max_faces)
+                decimation_applied = True
+                original_faces_count = num_faces
+                decimated_faces_count = inference_mesh.faces.shape[0]
+            except Exception as dec_err:
+                logger.warning(
+                    f"Decimation failed ({type(dec_err).__name__}: {dec_err}), "
+                    f"falling back to original mesh."
+                )
+                inference_mesh = mesh
+
+        # When decimation is applied, cleaning would change face order
+        # and break the centroid-based label transfer mapping.
+        if decimation_applied:
+            effective_clean_mesh = False
+
+        # 3. Submit GPU work (model load + inference + label transfer) to the queue.
+        #    All GPU-bound work is consolidated into a single sync function so the
+        #    Semaphore is held for the entire duration.
+        def run_inference_sync():
+            _model = None
+            try:
+                _model = load_model_instance(
+                    point_num=point_num,
+                    prompt_num=prompt_num,
+                    threshold=threshold,
+                    post_process=post_process,
+                )
+
+                set_seed(seed)
+                logger.info("P3SAM model start segmentation.")
+                _aabb, _face_ids, _final_mesh = _model.predict_aabb(
+                    inference_mesh,
+                    save_path=job_dir,
+                    save_mid_res=False,
+                    show_info=True,
+                    clean_mesh_flag=effective_clean_mesh,
+                    seed=seed,
+                    prompt_bs=prompt_bs,
+                    is_parallel=False,
+                )
+                logger.info("Segmentation done.")
+
+                if decimation_applied:
+                    _face_ids = transfer_labels(mesh, inference_mesh, _face_ids)
+                    return _face_ids, mesh      # export on original (preserves UV)
+                else:
+                    return _face_ids, _final_mesh
+
+            finally:
+                if _model is not None:
+                    release_model_memory(_model)
+
+        face_ids, export_mesh = await _submit_to_gpu_worker(run_inference_sync)
+
+        # 4. Export GLB (CPU — outside queue)
+        unique_ids = np.unique(face_ids)
+        part_ids = [int(uid) for uid in unique_ids if uid >= 0]
+        num_parts = len(part_ids)
+
+        if has_texture:
+            scene = trimesh.Scene()
+            for part_id in part_ids:
+                face_mask = np.where(face_ids == part_id)[0]
+                sub = export_mesh.submesh([face_mask], append=True)
+                scene.add_geometry(sub, node_name=f"part_{part_id}")
+            scene.export(output_glb_path)
+            logger.info(f"Exported {num_parts} textured parts (UV preserved).")
+        else:
+            rng = np.random.default_rng(seed)
+            color_map = {
+                uid: rng.integers(30, 230, size=3, dtype=np.uint8)
+                for uid in part_ids
+            }
+            face_colors = np.array(
+                [color_map[fid] if fid >= 0 else [64, 64, 64] for fid in face_ids],
+                dtype=np.uint8,
+            )
+            mesh_out = export_mesh.copy()
+            mesh_out.visual.face_colors = face_colors
+            mesh_out.export(output_glb_path)
+            logger.info(f"Exported {num_parts} color-coded parts (no texture).")
+
+        return {
+            "segmented_glb": f"/download/{request_id}/segmented_output_parts.glb",
+            "request_id": request_id,
+            "num_parts": num_parts,
+            "texture_preserved": has_texture,
+            "decimation_applied": decimation_applied,
+            "original_faces": original_faces_count,
+            "decimated_faces": decimated_faces_count,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        status, error_code, message = classify_exception(e)
+        logger.error(f"[{error_code}] request_id={request_id} | {type(e).__name__}: {e}")
+        traceback.print_exc()
+        headers = {"Retry-After": "30"} if status == 503 else {}
+        raise HTTPException(
+            status_code=status,
+            detail={"error_code": error_code, "message": message},
+            headers=headers,
+        )
+
+@app.get("/download/{request_id}/{file_name}")
+async def download_file(request_id: str, file_name: str):
+    file_path = os.path.join(OUTPUT_DIR, request_id, file_name)
+    if not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(file_path, media_type='application/octet-stream', filename=file_name)
+
+@app.on_event("shutdown")
+async def cleanup():
+    shutil.rmtree(OUTPUT_DIR, ignore_errors=True)
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=5001)
