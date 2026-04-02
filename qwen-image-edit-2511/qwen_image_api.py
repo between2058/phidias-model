@@ -15,12 +15,16 @@ import numpy as np
 from typing import Any, Dict, List, Literal, Optional
 from PIL import Image
 
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 import traceback
+from slowapi import Limiter
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 
 # --- Diffusers Imports ---
 from diffusers import QwenImagePipeline, QwenImageEditPlusPipeline
@@ -126,6 +130,29 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ---------------------------------------------------------------------------
+# Per-IP rate limiting (slowapi)
+#
+# Inference endpoints  : 15/minute  — tight, each request consumes GPU minutes
+# Download endpoints   : 120/minute — loose, just file serving
+# Health               : unlimited  — monitoring probes must never be blocked
+# ---------------------------------------------------------------------------
+_limiter = Limiter(key_func=get_remote_address, default_limits=[])
+app.state.limiter = _limiter
+app.add_middleware(SlowAPIMiddleware)
+
+
+async def _rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded) -> JSONResponse:
+    """Return the same error envelope shape used by the rest of the API."""
+    return JSONResponse(
+        status_code=429,
+        content={"detail": {"error_code": "RATE_LIMITED", "message": f"Rate limit exceeded: {exc.detail}"}},
+        headers={"Retry-After": "60"},
+    )
+
+
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # 建立暫存目錄
 OUTPUT_DIR = tempfile.mkdtemp()
@@ -374,7 +401,9 @@ async def health_check():
 # =============================================================================
 
 @app.post("/text2img", response_model=Text2ImgResponse, responses=GPU_ERROR_RESPONSES)
+@_limiter.limit("15/minute")
 async def text_to_image(
+    request: Request,
     prompt: str = Form(..., description="生成提示詞"),
     negative_prompt: str = Form("low quality, bad anatomy, blurry, distorted", description="負向提示詞"),
     aspect_ratio: Literal["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"] = Form("16:9", description="輸出圖片長寬比"),
@@ -462,7 +491,9 @@ async def text_to_image(
 # =============================================================================
 
 @app.post("/edit", response_model=EditResponse, responses=GPU_ERROR_RESPONSES)
+@_limiter.limit("15/minute")
 async def edit_image(
+    request: Request,
     file: UploadFile = File(...),
     prompt: str = Form(..., description="編輯指令"),
     steps: int = Form(40, ge=1, le=100, description="擴散步數"),
@@ -556,7 +587,9 @@ async def edit_image(
 # =============================================================================
 
 @app.post("/edit-multi", response_model=EditMultiResponse, responses=GPU_ERROR_RESPONSES)
+@_limiter.limit("15/minute")
 async def edit_multi_images(
+    request: Request,
     files: List[UploadFile] = File(..., description="上傳多張圖片"),
     prompt: str = Form(..., description="編輯指令"),
     steps: int = Form(40, ge=1, le=100, description="擴散步數"),
@@ -654,7 +687,9 @@ async def edit_multi_images(
 # =============================================================================
 
 @app.post("/angle", response_model=AngleResponse, responses=GPU_ERROR_RESPONSES)
+@_limiter.limit("15/minute")
 async def change_angle(
+    request: Request,
     file: UploadFile = File(...),
     mode: Literal["custom", "multi"] = Form("custom", description="'custom' for single angle, 'multi' for 3 views (right/back/left)"),
     azimuth: float = Form(0, ge=0.0, le=360.0, description="Horizontal rotation in degrees (0–360); snapped to nearest supported value"),
@@ -774,7 +809,8 @@ async def change_angle(
 # =============================================================================
 
 @app.get("/download/{request_id}/{file_name}")
-async def download_file(request_id: str, file_name: str):
+@_limiter.limit("120/minute")
+async def download_file(request: Request, request_id: str, file_name: str):
     file_path = os.path.join(OUTPUT_DIR, request_id, file_name)
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="File not found")
