@@ -16,10 +16,14 @@ from typing import Any, Literal
 # --- 1. 環境變數設定 (必須在所有 import 之前) ---
 os.environ['SPCONV_ALGO'] = 'native'
 
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import FastAPI, File, UploadFile, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
+from slowapi import Limiter
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 
 # --- ReconViaGen 特有的 Imports ---
 from trellis.pipelines import TrellisVGGTTo3DPipeline
@@ -93,6 +97,28 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ---------------------------------------------------------------------------
+# Per-IP rate limiting (slowapi)
+#
+# Inference endpoints  : 15/minute
+# Download endpoints   : 120/minute
+# Health               : unlimited
+# ---------------------------------------------------------------------------
+_limiter = Limiter(key_func=get_remote_address, default_limits=[])
+app.state.limiter = _limiter
+app.add_middleware(SlowAPIMiddleware)
+
+
+async def _rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={"detail": {"error_code": "RATE_LIMITED", "message": f"Rate limit exceeded: {exc.detail}"}},
+        headers={"Retry-After": "60"},
+    )
+
+
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 OUTPUT_DIR = tempfile.mkdtemp()
 app_logger.info(f"Output directory: {OUTPUT_DIR}")
@@ -336,7 +362,9 @@ async def _run_pipeline(
 # =============================================================================
 
 @app.post("/generate-single")
+@_limiter.limit("15/minute")
 async def generate_single_image(
+    request: Request,
     file: UploadFile = File(...),
     seed: int = 0,
     simplify: float = 0.95,
@@ -376,7 +404,9 @@ async def generate_single_image(
 
 
 @app.post("/generate-batch")
+@_limiter.limit("15/minute")
 async def generate_batch_images(
+    request: Request,
     files: list[UploadFile] = File(...),
     seed: int = 0,
     simplify: float = 0.95,
@@ -471,7 +501,9 @@ async def generate_batch_images(
 
 
 @app.post("/generate-multi")
+@_limiter.limit("15/minute")
 async def generate_multi_image(
+    request: Request,
     files: list[UploadFile] = File(...),
     seed: int = 0,
     simplify: float = 0.95,
@@ -526,7 +558,8 @@ async def generate_multi_image(
 # =============================================================================
 
 @app.get("/download/{request_id}/{file_name}")
-async def download_file(request_id: str, file_name: str):
+@_limiter.limit("120/minute")
+async def download_file(request: Request, request_id: str, file_name: str):
     file_path = os.path.join(OUTPUT_DIR, request_id, file_name)
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="找不到文件")
