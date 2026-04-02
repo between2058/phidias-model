@@ -250,6 +250,56 @@ def flush_gpu():
         torch.cuda.empty_cache()
     log_gpu_memory("after flush")
 
+
+class _ModelCache:
+    """Single-slot GPU model cache.
+
+    Keeps the most recently used pipeline loaded in VRAM.
+    Evicts (CPU-offload + delete) the current pipeline when a different key
+    is requested.
+
+    Thread safety: guaranteed by _gpu_semaphore (Semaphore(1)) — only one
+    thread ever calls these methods at a time.
+    """
+
+    def __init__(self) -> None:
+        self._pipe = None
+        self._key: Optional[str] = None
+
+    def get(self, key: str):
+        """Return the loaded pipeline if key matches, else None."""
+        if self._key == key and self._pipe is not None:
+            logger.info(f"[ModelCache] hit: {key}")
+            return self._pipe
+        return None
+
+    def put(self, key: str, pipe) -> None:
+        """Store a freshly loaded pipeline. Call after a cache miss + load."""
+        self._pipe = pipe
+        self._key = key
+        logger.info(f"[ModelCache] stored: {key}")
+
+    def evict(self) -> None:
+        """CPU-offload and delete the cached pipeline, then flush VRAM.
+
+        No-op if cache is already empty.
+        """
+        if self._pipe is None:
+            return
+        logger.info(f"[ModelCache] evicting: {self._key}")
+        try:
+            self._pipe.to("cpu")
+        except Exception:
+            pass
+        del self._pipe
+        self._pipe = None
+        self._key = None
+        flush_gpu()
+
+
+_model_cache = _ModelCache()
+
+
 def classify_exception(e: Exception) -> tuple[int, str, str]:
     """
     將例外分類為對應的 HTTP 狀態碼、錯誤代碼與說明。
@@ -425,15 +475,18 @@ async def text_to_image(
     logger.info(f"[Text2Img] id={request_id} prompt={prompt[:60]!r} size={width}x{height} samples={num_samples}")
 
     def run_inference():
-        pipe = None
         try:
-            log_gpu_memory("before model load")
-            logger.info("Loading Qwen-Image-2512...")
-            pipe = QwenImagePipeline.from_pretrained(
-                "Qwen/Qwen-Image-2512",
-                torch_dtype=DTYPE
-            ).to(DEVICE)
-            log_gpu_memory("model loaded")
+            pipe = _model_cache.get("text2img")
+            if pipe is None:
+                _model_cache.evict()
+                log_gpu_memory("before model load")
+                logger.info("Loading Qwen-Image-2512...")
+                pipe = QwenImagePipeline.from_pretrained(
+                    "Qwen/Qwen-Image-2512",
+                    torch_dtype=DTYPE
+                ).to(DEVICE)
+                _model_cache.put("text2img", pipe)
+                log_gpu_memory("model loaded")
 
             seeds = [random.randint(0, MAX_SEED) for _ in range(num_samples)]
             paths = []
@@ -451,14 +504,13 @@ async def text_to_image(
                 ).images[0]
                 path = save_image(image, req_dir, f"output_{i}.png")
                 paths.append(path)
-                del image  # release immediately, don't wait for loop end
+                del image
 
             return paths, seeds
-        finally:
-            if pipe:
-                pipe.to('cpu')  # move to CPU first to free VRAM immediately
-                del pipe
-            flush_gpu()
+
+        except Exception:
+            _model_cache.evict()
+            raise
 
     try:
         output_paths, used_seeds = await _submit_to_gpu_worker(run_inference)
@@ -519,15 +571,18 @@ async def edit_image(
     logger.info(f"[Edit] id={request_id} prompt={prompt!r} samples={num_samples}")
 
     def run_inference():
-        pipe = None
         try:
-            log_gpu_memory("before model load")
-            logger.info("Loading Qwen-Image-Edit-2511...")
-            pipe = QwenImageEditPlusPipeline.from_pretrained(
-                "Qwen/Qwen-Image-Edit-2511",
-                torch_dtype=DTYPE
-            ).to(DEVICE)
-            log_gpu_memory("model loaded")
+            pipe = _model_cache.get("edit")
+            if pipe is None:
+                _model_cache.evict()
+                log_gpu_memory("before model load")
+                logger.info("Loading Qwen-Image-Edit-2511...")
+                pipe = QwenImageEditPlusPipeline.from_pretrained(
+                    "Qwen/Qwen-Image-Edit-2511",
+                    torch_dtype=DTYPE
+                ).to(DEVICE)
+                _model_cache.put("edit", pipe)
+                log_gpu_memory("model loaded")
 
             img_obj = Image.open(input_path).convert("RGB")
             seeds = [random.randint(0, MAX_SEED) for _ in range(num_samples)]
@@ -545,15 +600,14 @@ async def edit_image(
                 ).images[0]
                 path = save_image(output, req_dir, f"result_{i}.png")
                 paths.append(path)
-                del output  # release immediately, don't wait for loop end
+                del output
 
             del img_obj
             return paths, seeds
-        finally:
-            if pipe:
-                pipe.to('cpu')  # move to CPU first to free VRAM immediately
-                del pipe
-            flush_gpu()
+
+        except Exception:
+            _model_cache.evict()
+            raise
 
     try:
         output_paths, used_seeds = await _submit_to_gpu_worker(run_inference)
@@ -623,18 +677,20 @@ async def edit_multi_images(
         input_urls.append(f"/download/{request_id}/{filename}")
 
     def run_inference():
-        pipe = None
         try:
-            log_gpu_memory("before model load")
-            logger.info("Loading Qwen-Image-Edit-2511...")
-            pipe = QwenImageEditPlusPipeline.from_pretrained(
-                "Qwen/Qwen-Image-Edit-2511",
-                torch_dtype=DTYPE
-            ).to(DEVICE)
-            log_gpu_memory("model loaded")
+            pipe = _model_cache.get("edit")
+            if pipe is None:
+                _model_cache.evict()
+                log_gpu_memory("before model load")
+                logger.info("Loading Qwen-Image-Edit-2511...")
+                pipe = QwenImageEditPlusPipeline.from_pretrained(
+                    "Qwen/Qwen-Image-Edit-2511",
+                    torch_dtype=DTYPE
+                ).to(DEVICE)
+                _model_cache.put("edit", pipe)
+                log_gpu_memory("model loaded")
 
             generator = torch.Generator(device=DEVICE).manual_seed(seed)
-
             logger.info("Editing stitched image...")
             output_stitched = pipe(
                 image=input_images_pil,
@@ -650,11 +706,9 @@ async def edit_multi_images(
             del output_stitched
             return [f"/download/{request_id}/{output_filename}"]
 
-        finally:
-            if pipe:
-                pipe.to('cpu')  # move to CPU first to free VRAM immediately
-                del pipe
-            flush_gpu()
+        except Exception:
+            _model_cache.evict()
+            raise
 
     try:
         result_urls = await _submit_to_gpu_worker(run_inference)
@@ -722,28 +776,31 @@ async def change_angle(
         prompts_map["custom"] = build_angle_prompt(azimuth, elevation, distance)
 
     def run_inference():
-        pipe = None
         try:
-            log_gpu_memory("before model load")
-            logger.info("Loading Qwen-Image-Edit-2511 with LoRAs...")
-            pipe = QwenImageEditPlusPipeline.from_pretrained(
-                "Qwen/Qwen-Image-Edit-2511",
-                torch_dtype=DTYPE
-            ).to(DEVICE)
+            pipe = _model_cache.get("angle")
+            if pipe is None:
+                _model_cache.evict()
+                log_gpu_memory("before model load")
+                logger.info("Loading Qwen-Image-Edit-2511 with LoRAs...")
+                pipe = QwenImageEditPlusPipeline.from_pretrained(
+                    "Qwen/Qwen-Image-Edit-2511",
+                    torch_dtype=DTYPE
+                ).to(DEVICE)
 
-            logger.info("Loading adapters (Lightning + Angle)...")
-            pipe.load_lora_weights(
-                "lightx2v/Qwen-Image-Edit-2511-Lightning",
-                weight_name="Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
-                adapter_name="lightning"
-            )
-            pipe.load_lora_weights(
-                "fal/Qwen-Image-Edit-2511-Multiple-Angles-LoRA",
-                weight_name="qwen-image-edit-2511-multiple-angles-lora.safetensors",
-                adapter_name="angles"
-            )
-            pipe.set_adapters(["lightning", "angles"], adapter_weights=[1.0, 1.0])
-            log_gpu_memory("model + LoRA loaded")
+                logger.info("Loading adapters (Lightning + Angle)...")
+                pipe.load_lora_weights(
+                    "lightx2v/Qwen-Image-Edit-2511-Lightning",
+                    weight_name="Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
+                    adapter_name="lightning"
+                )
+                pipe.load_lora_weights(
+                    "fal/Qwen-Image-Edit-2511-Multiple-Angles-LoRA",
+                    weight_name="qwen-image-edit-2511-multiple-angles-lora.safetensors",
+                    adapter_name="angles"
+                )
+                pipe.set_adapters(["lightning", "angles"], adapter_weights=[1.0, 1.0])
+                _model_cache.put("angle", pipe)
+                log_gpu_memory("model + LoRA loaded")
 
             img_obj = Image.open(input_path).convert("RGB").resize((1024, 1024), Image.LANCZOS)
             results = {}
@@ -752,7 +809,6 @@ async def change_angle(
             for key, prompt_str in prompts_map.items():
                 logger.info(f"Generating view: {key} ({prompt_str})")
                 generator = torch.Generator(device=DEVICE).manual_seed(seed)
-
                 out_img = pipe(
                     image=[img_obj],
                     prompt=prompt_str,
@@ -763,21 +819,17 @@ async def change_angle(
                     guidance_scale=1.0,
                     num_images_per_prompt=1,
                 ).images[0]
-
                 filename = f"output_{key}.png"
                 save_image(out_img, req_dir, filename)
                 results[key] = f"/download/{request_id}/{filename}"
-                del out_img  # release immediately, don't wait for loop end
+                del out_img
 
             del img_obj
             return results
 
-        finally:
-            if pipe:
-                pipe.unload_lora_weights()  # explicitly unload LoRA before deletion
-                pipe.to('cpu')  # move to CPU first to free VRAM immediately
-                del pipe
-            flush_gpu()
+        except Exception:
+            _model_cache.evict()
+            raise
 
     try:
         results = await _submit_to_gpu_worker(run_inference)
