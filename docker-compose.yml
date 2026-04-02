@@ -224,14 +224,13 @@ services:
       - SPCONV_ALGO=native
       - HF_HOME=/root/.cache/huggingface
       - HUGGINGFACE_HUB_CACHE=/root/.cache/huggingface
-      - NVIDIA_VISIBLE_DEVICES=${P3SAM_GPU_ID:-0}
 
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              count: all
+              device_ids: ["${P3SAM_GPU_ID:-1}"]
               capabilities: [gpu]
 
     healthcheck:

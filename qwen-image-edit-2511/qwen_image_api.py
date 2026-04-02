@@ -289,8 +289,8 @@ class _ModelCache:
         logger.info(f"[ModelCache] evicting: {self._key}")
         try:
             self._pipe.to("cpu")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"[ModelCache] pipe.to('cpu') failed during evict: {exc}")
         del self._pipe
         self._pipe = None
         self._key = None
