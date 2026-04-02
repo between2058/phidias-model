@@ -166,10 +166,14 @@ import numpy as np
 import torch # 引入 torch 以控制顯存
 import asyncio
 from typing import Any, List
-from fastapi import FastAPI, File, Form, UploadFile, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, UploadFile, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
+from slowapi import Limiter
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 from pydantic import BaseModel, Field
 import uvicorn
 import traceback
@@ -273,6 +277,28 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ---------------------------------------------------------------------------
+# Per-IP rate limiting (slowapi)
+#
+# Inference endpoints  : 15/minute
+# Download endpoints   : 120/minute
+# Health               : unlimited
+# ---------------------------------------------------------------------------
+_limiter = Limiter(key_func=get_remote_address, default_limits=[])
+app.state.limiter = _limiter
+app.add_middleware(SlowAPIMiddleware)
+
+
+async def _rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={"detail": {"error_code": "RATE_LIMITED", "message": f"Rate limit exceeded: {exc.detail}"}},
+        headers={"Retry-After": "60"},
+    )
+
+
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # Configuration
 OUTPUT_DIR = tempfile.mkdtemp()
@@ -468,6 +494,45 @@ def release_model_memory(model):
     except Exception as cleanup_err:
         logger.warning(f"GPU memory cleanup failed (non-critical): {type(cleanup_err).__name__}: {cleanup_err}")
 
+class _ModelCache:
+    """Single-slot GPU cache for AutoMask instances.
+
+    Cache key = (point_num, prompt_num, threshold, post_process).
+    Evicts when a different key is requested or on any GPU error.
+
+    Thread safety: guaranteed by _gpu_semaphore (Semaphore(1)).
+    """
+
+    def __init__(self) -> None:
+        self._model = None
+        self._key: tuple | None = None
+
+    def get(self, key: tuple):
+        """Return cached model if key matches, else None."""
+        if self._key == key and self._model is not None:
+            logger.info(f"[ModelCache] hit: {key}")
+            return self._model
+        return None
+
+    def put(self, key: tuple, model) -> None:
+        """Store a freshly loaded model. Call after a cache miss + load."""
+        self._model = model
+        self._key = key
+        logger.info(f"[ModelCache] stored: {key}")
+
+    def evict(self) -> None:
+        """Release GPU memory for the cached model. No-op if empty."""
+        if self._model is None:
+            return
+        logger.info(f"[ModelCache] evicting: {self._key}")
+        release_model_memory(self._model)
+        self._model = None
+        self._key = None
+
+
+_model_cache = _ModelCache()
+
+
 @app.on_event("startup")
 async def _start_gpu_worker():
     asyncio.create_task(_gpu_worker_loop())
@@ -486,7 +551,9 @@ async def health_check():
 
 
 @app.post("/segment", response_model=SegmentResponse, responses=GPU_ERROR_RESPONSES)
+@_limiter.limit("15/minute")
 async def segment_3d(
+    request: Request,
     file: UploadFile = File(...),
     point_num: int = Form(100000, ge=1000, le=500000, description="點雲取樣數量，越大越精確但越慢"),
     prompt_num: int = Form(400, ge=10, le=1000, description="分割 Prompt 數量"),
@@ -503,8 +570,6 @@ async def segment_3d(
             status_code=422,
             detail=f"Unsupported file type '{ext}'. Must be one of: {sorted(SUPPORTED_MESH_EXTENSIONS)}",
         )
-
-    model = None # 初始化變數以便 finally 區塊存取
 
     request_id = str(uuid.uuid4())
     job_dir = os.path.join(OUTPUT_DIR, request_id)
@@ -568,14 +633,18 @@ async def segment_3d(
         #    All GPU-bound work is consolidated into a single sync function so the
         #    Semaphore is held for the entire duration.
         def run_inference_sync():
-            _model = None
+            cache_key = (point_num, prompt_num, threshold, post_process)
             try:
-                _model = load_model_instance(
-                    point_num=point_num,
-                    prompt_num=prompt_num,
-                    threshold=threshold,
-                    post_process=post_process,
-                )
+                _model = _model_cache.get(cache_key)
+                if _model is None:
+                    _model_cache.evict()
+                    _model = load_model_instance(
+                        point_num=point_num,
+                        prompt_num=prompt_num,
+                        threshold=threshold,
+                        post_process=post_process,
+                    )
+                    _model_cache.put(cache_key, _model)
 
                 set_seed(seed)
                 logger.info("P3SAM model start segmentation.")
@@ -593,13 +662,13 @@ async def segment_3d(
 
                 if decimation_applied:
                     _face_ids = transfer_labels(mesh, inference_mesh, _face_ids)
-                    return _face_ids, mesh      # export on original (preserves UV)
+                    return _face_ids, mesh
                 else:
                     return _face_ids, _final_mesh
 
-            finally:
-                if _model is not None:
-                    release_model_memory(_model)
+            except Exception:
+                _model_cache.evict()
+                raise
 
         face_ids, export_mesh = await _submit_to_gpu_worker(run_inference_sync)
 
@@ -655,7 +724,8 @@ async def segment_3d(
         )
 
 @app.get("/download/{request_id}/{file_name}")
-async def download_file(request_id: str, file_name: str):
+@_limiter.limit("120/minute")
+async def download_file(request: Request, request_id: str, file_name: str):
     file_path = os.path.join(OUTPUT_DIR, request_id, file_name)
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="File not found")
