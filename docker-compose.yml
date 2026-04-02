@@ -175,7 +175,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ["${RECONVIAGEN_GPU_ID:-0}"]
+              device_ids: ["${RECONVIAGEN_GPU_ID:-1}"]
               capabilities: [gpu]
 
     healthcheck:
