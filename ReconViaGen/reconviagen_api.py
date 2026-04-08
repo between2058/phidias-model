@@ -187,7 +187,7 @@ async def _submit_to_gpu_worker(sync_fn: Any, request_id: str, req_dir: str) -> 
             detail={"error_code": "QUEUE_FULL", "message": "Server busy, please retry later"},
             headers={"Retry-After": "30"},
         )
-    if not _check_vram_available(limit_gb=40.0):
+    if not _check_vram_available(limit_gb=88.0):
         raise HTTPException(
             status_code=503,
             detail={"error_code": "VRAM_LIMIT_EXCEEDED", "message": "GPU memory limit reached, please retry later"},
