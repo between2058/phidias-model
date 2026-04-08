@@ -39,6 +39,7 @@ huggingface_hub==0.33.4
 safetensors
 
 # ── Utilities ─────────────────────────────────────────────────────────────────
+nvidia-ml-py
 numpy==1.26.4
 tqdm
 easydict

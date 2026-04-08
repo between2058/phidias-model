@@ -5,13 +5,15 @@ import uuid
 import gc
 import asyncio
 import datetime
+import time
+from dataclasses import dataclass
 import logging
 import logging.handlers
 import torch
 import numpy as np
 import imageio
 from PIL import Image
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
 # --- 1. 環境變數設定 (必須在所有 import 之前) ---
 os.environ['SPCONV_ALGO'] = 'native'
@@ -24,6 +26,7 @@ from slowapi import Limiter
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
+import pynvml
 
 # --- ReconViaGen 特有的 Imports ---
 from trellis.pipelines import TrellisVGGTTo3DPipeline
@@ -127,14 +130,24 @@ app_logger.info(f"Output directory: {OUTPUT_DIR}")
 pipeline = None
 
 # ---------------------------------------------------------------------------
-# GPU request queue
-#
-# Replaces the previous asyncio.Lock() pattern.
-# maxsize=5  → max wait ~5 min  (each inference ~60s)
-# INFERENCE_TIMEOUT < Nginx proxy_read_timeout (360s)
+# Job store
 # ---------------------------------------------------------------------------
-QUEUE_MAX_SIZE = 5
-INFERENCE_TIMEOUT = 330.0   # seconds; Nginx proxy_read_timeout = 360s
+@dataclass
+class JobRecord:
+    job_id: str
+    status: str          # "queued" | "processing" | "completed" | "failed"
+    created_at: datetime.datetime
+    result: Optional[Any] = None
+    error: Optional[dict] = None
+    output_dir: Optional[str] = None
+
+_jobs: dict[str, JobRecord] = {}
+
+
+# ---------------------------------------------------------------------------
+# GPU request queue (single queue — ReconViaGen has one model)
+# ---------------------------------------------------------------------------
+QUEUE_MAX_SIZE: int = int(os.environ.get("QUEUE_MAX_SIZE", "5"))
 
 _infer_queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX_SIZE)
 _gpu_semaphore = asyncio.Semaphore(1)
@@ -145,27 +158,28 @@ async def _gpu_worker_loop() -> None:
     """Single GPU worker: serialises all inference tasks through the Semaphore."""
     global _gpu_processing
     while True:
-        future, sync_fn = await _infer_queue.get()
+        job_id, sync_fn = await _infer_queue.get()
         async with _gpu_semaphore:
             _gpu_processing = True
+            _jobs[job_id].status = "processing"
             try:
                 result = await run_in_threadpool(sync_fn)
-                if not future.cancelled():
-                    future.set_result(result)
+                _jobs[job_id].status = "completed"
+                _jobs[job_id].result = result
             except Exception as exc:
-                if not future.cancelled():
-                    future.set_exception(exc)
+                error_msg = str(exc)
+                _jobs[job_id].status = "failed"
+                _jobs[job_id].error = {"error_code": "INFERENCE_ERROR", "message": error_msg}
             finally:
                 _gpu_processing = False
                 _infer_queue.task_done()
 
 
-async def _submit_to_gpu_worker(sync_fn: Any) -> Any:
-    """Enqueue a synchronous inference callable and await its result.
+async def _submit_to_gpu_worker(sync_fn: Any, request_id: str, req_dir: str) -> int:
+    """Enqueue an inference job and return its 1-based queue position.
 
-    Raises:
-        HTTPException(429): queue is full — too many pending requests.
-        HTTPException(504): inference did not finish within INFERENCE_TIMEOUT.
+    Raises HTTPException(429) if the queue is full.
+    Creates a JobRecord in _jobs with status='queued'.
     """
     if _infer_queue.full():
         raise HTTPException(
@@ -173,17 +187,37 @@ async def _submit_to_gpu_worker(sync_fn: Any) -> Any:
             detail={"error_code": "QUEUE_FULL", "message": "Server busy, please retry later"},
             headers={"Retry-After": "30"},
         )
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future = loop.create_future()
-    await _infer_queue.put((future, sync_fn))
-    try:
-        return await asyncio.wait_for(asyncio.shield(future), timeout=INFERENCE_TIMEOUT)
-    except asyncio.TimeoutError:
-        future.cancel()
+    if not _check_vram_available(limit_gb=40.0):
         raise HTTPException(
-            status_code=504,
-            detail={"error_code": "INFERENCE_TIMEOUT", "message": "Inference timed out"},
+            status_code=503,
+            detail={"error_code": "VRAM_LIMIT_EXCEEDED", "message": "GPU memory limit reached, please retry later"},
+            headers={"Retry-After": "30"},
         )
+    _jobs[request_id] = JobRecord(
+        job_id=request_id,
+        status="queued",
+        created_at=datetime.datetime.now(),
+        output_dir=req_dir,
+    )
+    await _infer_queue.put((request_id, sync_fn))
+    return _infer_queue.qsize()
+
+
+async def _cleanup_loop() -> None:
+    """Periodically delete completed/failed jobs older than 90 minutes."""
+    while True:
+        await asyncio.sleep(30 * 60)
+        cutoff = datetime.datetime.now() - datetime.timedelta(minutes=90)
+        to_delete = [
+            jid for jid, job in list(_jobs.items())
+            if job.status in ("completed", "failed") and job.created_at < cutoff
+        ]
+        for jid in to_delete:
+            job = _jobs.pop(jid, None)
+            if job and job.output_dir:
+                shutil.rmtree(job.output_dir, ignore_errors=True)
+        if to_delete:
+            app_logger.info(f"[TTL Cleanup] Removed {len(to_delete)} expired job(s)")
 
 
 # =============================================================================
@@ -198,6 +232,18 @@ def log_gpu_memory(label: str):
         app_logger.info(
             f"GPU memory [{label}]: allocated={allocated:.2f} GB  reserved={reserved:.2f} GB"
         )
+
+
+def _check_vram_available(limit_gb: float) -> bool:
+    """Return True if used VRAM on GPU 0 is below limit_gb. Fail-open on errors."""
+    try:
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        used_gb = info.used / 1024 ** 3
+        return used_gb < limit_gb
+    except Exception:
+        return True  # nvml unavailable — let the request through
 
 
 # =============================================================================
@@ -234,7 +280,8 @@ def ensure_model_loaded():
 @app.on_event("startup")
 async def _start_gpu_worker():
     asyncio.create_task(_gpu_worker_loop())
-    app_logger.info(f"GPU worker started (queue maxsize={QUEUE_MAX_SIZE}, timeout={INFERENCE_TIMEOUT}s)")
+    asyncio.create_task(_cleanup_loop())
+    app_logger.info(f"GPU worker started (queue maxsize={QUEUE_MAX_SIZE})")
 
 @app.on_event("shutdown")
 async def cleanup():
@@ -256,6 +303,7 @@ async def health_check():
         "gpu_busy": _gpu_processing,
         "queue_size": _infer_queue.qsize(),
         "queue_capacity": QUEUE_MAX_SIZE,
+        "active_jobs": len(_jobs),
     }
 
 
@@ -263,28 +311,21 @@ async def health_check():
 # Internal pipeline helper
 # =============================================================================
 
-async def _run_pipeline(
-    images, request_id, seed, simplify, texture_size,
-    ss_guidance_strength, ss_sampling_steps,
-    slat_guidance_strength, slat_sampling_steps,
-    multiimage_algo
-):
-    output_dir = os.path.join(OUTPUT_DIR, request_id)
+def _build_pipeline_sync(images, request_id, output_dir, seed, simplify, texture_size,
+                          ss_guidance_strength, ss_sampling_steps,
+                          slat_guidance_strength, slat_sampling_steps,
+                          multiimage_algo):
+    """Return a synchronous callable that runs the full pipeline for one request.
 
+    The returned function runs inside ThreadPoolExecutor via the GPU worker.
+    It returns the result dict that will be stored in _jobs[request_id].result.
+    """
     def run_all_sync():
-        """
-        Runs inside ThreadPoolExecutor via the GPU worker.
-        Combines model loading, preprocessing, inference, and post-processing
-        so that the entire pipeline holds the Semaphore for its full duration.
-        """
         global pipeline
 
-        # 1. Ensure model is loaded
         ensure_model_loaded()
-
         app_logger.info(f"開始處理請求 {request_id}")
 
-        # 2. Preprocessing
         app_logger.info(f"[Step 1] 正在執行去背與預處理... (數量: {len(images)})")
         processed_images = []
         for img in images:
@@ -294,7 +335,6 @@ async def _run_pipeline(
 
         app_logger.info(f"預處理完成，圖片尺寸: {processed_images[0].size}")
 
-        # 3. 3D generation
         app_logger.info("[Step 2] 開始 3D 生成...")
         outputs, _, _ = pipeline.run(
             image=processed_images,
@@ -312,7 +352,6 @@ async def _run_pipeline(
             mode=multiimage_algo,
         )
 
-        # 4. Post-processing: render videos
         video_gs = render_utils.render_video(outputs['gaussian'][0], num_frames=120)['color']
         video_gs_path = os.path.join(output_dir, "gs.mp4")
         imageio.mimsave(video_gs_path, video_gs, fps=15)
@@ -324,7 +363,6 @@ async def _run_pipeline(
         video_rf_path = os.path.join(output_dir, "rf.mp4")
         shutil.copy(video_gs_path, video_rf_path)
 
-        # 5. Post-processing: export GLB + PLY
         gs = outputs['gaussian'][0]
         mesh = outputs['mesh'][0]
         glb = postprocessing_utils.to_glb(gs, mesh, simplify=simplify, texture_size=texture_size, verbose=False)
@@ -341,20 +379,10 @@ async def _run_pipeline(
             "radiance_video": f"/download/{request_id}/rf.mp4",
             "mesh_video": f"/download/{request_id}/mesh.mp4",
             "glb_file": f"/download/{request_id}/output.glb",
-            "ply_file": f"/download/{request_id}/output.ply"
+            "ply_file": f"/download/{request_id}/output.ply",
         }
 
-    try:
-        result = await _submit_to_gpu_worker(run_all_sync)
-        return result
-    except HTTPException:
-        raise
-    except Exception as e:
-        app_logger.error(f"Inference Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        torch.cuda.empty_cache()
-        log_gpu_memory("after flush")
+    return run_all_sync
 
 
 # =============================================================================
@@ -374,33 +402,29 @@ async def generate_single_image(
     slat_guidance_strength: float = 3.0,
     slat_sampling_steps: int = 12,
 ):
+    request_id = str(uuid.uuid4())
+    req_dir = os.path.join(OUTPUT_DIR, request_id)
+    os.makedirs(req_dir, exist_ok=True)
+
+    input_path = os.path.join(req_dir, "input.png")
+    with open(input_path, "wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    image = Image.open(input_path)
+    sync_fn = _build_pipeline_sync(
+        images=[image], request_id=request_id, output_dir=req_dir,
+        seed=seed, simplify=simplify, texture_size=texture_size,
+        ss_guidance_strength=ss_guidance_strength, ss_sampling_steps=ss_sampling_steps,
+        slat_guidance_strength=slat_guidance_strength, slat_sampling_steps=slat_sampling_steps,
+        multiimage_algo="stochastic",
+    )
     try:
-        request_id = str(uuid.uuid4())
-        req_dir = os.path.join(OUTPUT_DIR, request_id)
-        os.makedirs(req_dir, exist_ok=True)
-
-        input_path = os.path.join(req_dir, "input.png")
-        with open(input_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-
-        image = Image.open(input_path)
-
-        return await _run_pipeline(
-            images=[image],
-            request_id=request_id,
-            seed=seed,
-            simplify=simplify,
-            texture_size=texture_size,
-            ss_guidance_strength=ss_guidance_strength,
-            ss_sampling_steps=ss_sampling_steps,
-            slat_guidance_strength=slat_guidance_strength,
-            slat_sampling_steps=slat_sampling_steps,
-            multiimage_algo="stochastic"
-        )
+        queue_pos = await _submit_to_gpu_worker(sync_fn, request_id, req_dir)
     except HTTPException:
+        shutil.rmtree(req_dir, ignore_errors=True)
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    app_logger.info(f"[Single] id={request_id} queued at position {queue_pos}")
+    return {"job_id": request_id, "status": "queued", "queue_position": queue_pos}
 
 
 @app.post("/generate-batch")
@@ -417,87 +441,70 @@ async def generate_batch_images(
     slat_sampling_steps: int = 12,
 ):
     """
-    Batch Mode:
-    接收多張不同圖片，依序對每張圖片執行 Single Image Inference。
+    Batch Mode: accepts multiple images, processes each sequentially.
+    The entire batch is one job — poll GET /jobs/{job_id} for results.
 
-    HTTP status:
-      200 — all items succeeded
-      207 — partial success (some failed, some succeeded)
-      400 — no files uploaded
-      500 — all items failed
+    Result shape when completed:
+      {"total_count": N, "succeeded": N, "failed": N, "results": [...]}
     """
     if len(files) < 1:
         raise HTTPException(status_code=400, detail="請至少上傳一張圖片")
 
-    batch_results = []
-    app_logger.info(f"[Batch Start] 收到 {len(files)} 張圖片，準備排隊處理...")
+    batch_request_id = str(uuid.uuid4())
+    batch_dir = os.path.join(OUTPUT_DIR, batch_request_id)
+    os.makedirs(batch_dir, exist_ok=True)
 
-    try:
-        for i, file in enumerate(files):
-            request_id = f"{uuid.uuid4()}_batch_{i}"
-            req_dir = os.path.join(OUTPUT_DIR, request_id)
-            os.makedirs(req_dir, exist_ok=True)
+    # Save all uploaded files up-front (can't read UploadFile inside threadpool)
+    items: list[tuple[str, str, Image.Image, str]] = []
+    for i, file in enumerate(files):
+        item_id = f"{batch_request_id}_item_{i}"
+        item_dir = os.path.join(OUTPUT_DIR, item_id)
+        os.makedirs(item_dir, exist_ok=True)
+        input_path = os.path.join(item_dir, "input.png")
+        with open(input_path, "wb") as buf:
+            shutil.copyfileobj(file.file, buf)
+        items.append((item_id, item_dir, Image.open(input_path), file.filename or f"image_{i}"))
 
-            app_logger.info(f"  [{i+1}/{len(files)}] 正在處理: {file.filename}")
-
-            input_path = os.path.join(req_dir, "input.png")
-            with open(input_path, "wb") as buffer:
-                shutil.copyfileobj(file.file, buffer)
-
-            image = Image.open(input_path)
-
+    def run_batch_sync():
+        batch_results = []
+        app_logger.info(f"[Batch Start] job={batch_request_id} count={len(items)}")
+        for item_id, item_dir, image, original_filename in items:
+            app_logger.info(f"  Processing: {original_filename}")
             try:
-                result = await _run_pipeline(
-                    images=[image],
-                    request_id=request_id,
-                    seed=seed,
-                    simplify=simplify,
-                    texture_size=texture_size,
-                    ss_guidance_strength=ss_guidance_strength,
-                    ss_sampling_steps=ss_sampling_steps,
-                    slat_guidance_strength=slat_guidance_strength,
-                    slat_sampling_steps=slat_sampling_steps,
-                    multiimage_algo="stochastic"
+                sync_fn = _build_pipeline_sync(
+                    images=[image], request_id=item_id, output_dir=item_dir,
+                    seed=seed, simplify=simplify, texture_size=texture_size,
+                    ss_guidance_strength=ss_guidance_strength, ss_sampling_steps=ss_sampling_steps,
+                    slat_guidance_strength=slat_guidance_strength, slat_sampling_steps=slat_sampling_steps,
+                    multiimage_algo="stochastic",
                 )
-
-                result["original_filename"] = file.filename
+                result = sync_fn()
+                result["original_filename"] = original_filename
                 result["status"] = "success"
                 batch_results.append(result)
-
             except Exception as e:
-                app_logger.error(f"  [{file.filename}] 處理失敗: {e}")
+                app_logger.error(f"  [{original_filename}] failed: {e}")
                 batch_results.append({
-                    "original_filename": file.filename,
+                    "original_filename": original_filename,
                     "status": "failed",
-                    "error": str(e)
+                    "error": str(e),
                 })
-
-        app_logger.info("[Batch End] 所有任務處理完成。")
-
         succeeded = sum(1 for r in batch_results if r.get("status") == "success")
-        failed = len(batch_results) - succeeded
-
-        response_body = {
-            "total_count": len(files),
+        app_logger.info(f"[Batch End] job={batch_request_id} succeeded={succeeded}/{len(items)}")
+        return {
+            "total_count": len(items),
             "succeeded": succeeded,
-            "failed": failed,
+            "failed": len(items) - succeeded,
             "results": batch_results,
         }
 
-        if succeeded == 0:
-            raise HTTPException(
-                status_code=500,
-                detail=f"All {len(files)} items failed. See 'results' for per-item errors.",
-            )
-
-        status_code = 207 if failed > 0 else 200
-        return JSONResponse(content=response_body, status_code=status_code)
-
+    try:
+        queue_pos = await _submit_to_gpu_worker(run_batch_sync, batch_request_id, batch_dir)
     except HTTPException:
+        shutil.rmtree(batch_dir, ignore_errors=True)
         raise
-    except Exception as e:
-        app_logger.error(f"Batch Critical Error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    app_logger.info(f"[Batch] id={batch_request_id} queued at position {queue_pos}")
+    return {"job_id": batch_request_id, "status": "queued", "queue_position": queue_pos}
 
 
 @app.post("/generate-multi")
@@ -519,38 +526,65 @@ async def generate_multi_image(
             status_code=422,
             detail=f"Invalid multiimage_algo '{multiimage_algo}'. Must be one of: {sorted(VALID_MULTIIMAGE_ALGOS)}",
         )
+    if len(files) < 1:
+        raise HTTPException(status_code=400, detail="請至少上傳一張圖片")
 
+    request_id = str(uuid.uuid4())
+    req_dir = os.path.join(OUTPUT_DIR, request_id)
+    os.makedirs(req_dir, exist_ok=True)
+
+    loaded_images = []
+    for i, file in enumerate(files):
+        file_path = os.path.join(req_dir, f"input_{i}.png")
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        loaded_images.append(Image.open(file_path))
+
+    sync_fn = _build_pipeline_sync(
+        images=loaded_images, request_id=request_id, output_dir=req_dir,
+        seed=seed, simplify=simplify, texture_size=texture_size,
+        ss_guidance_strength=ss_guidance_strength, ss_sampling_steps=ss_sampling_steps,
+        slat_guidance_strength=slat_guidance_strength, slat_sampling_steps=slat_sampling_steps,
+        multiimage_algo=multiimage_algo,
+    )
     try:
-        if len(files) < 1:
-            raise HTTPException(status_code=400, detail="請至少上傳一張圖片")
-
-        request_id = str(uuid.uuid4())
-        req_dir = os.path.join(OUTPUT_DIR, request_id)
-        os.makedirs(req_dir, exist_ok=True)
-
-        loaded_images = []
-        for i, file in enumerate(files):
-            file_path = os.path.join(req_dir, f"input_{i}.png")
-            with open(file_path, "wb") as buffer:
-                shutil.copyfileobj(file.file, buffer)
-            loaded_images.append(Image.open(file_path))
-
-        return await _run_pipeline(
-            images=loaded_images,
-            request_id=request_id,
-            seed=seed,
-            simplify=simplify,
-            texture_size=texture_size,
-            ss_guidance_strength=ss_guidance_strength,
-            ss_sampling_steps=ss_sampling_steps,
-            slat_guidance_strength=slat_guidance_strength,
-            slat_sampling_steps=slat_sampling_steps,
-            multiimage_algo=multiimage_algo
-        )
+        queue_pos = await _submit_to_gpu_worker(sync_fn, request_id, req_dir)
     except HTTPException:
+        shutil.rmtree(req_dir, ignore_errors=True)
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    app_logger.info(f"[Multi] id={request_id} queued at position {queue_pos}")
+    return {"job_id": request_id, "status": "queued", "queue_position": queue_pos}
+
+
+# =============================================================================
+# Jobs: polling endpoint
+# =============================================================================
+
+@app.get("/jobs/{job_id}")
+async def get_job_status(job_id: str):
+    """Poll for job status. Returns 404 if job_id is unknown or has expired."""
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "JOB_NOT_FOUND", "message": f"Job {job_id} not found or expired"},
+        )
+
+    queue_position = None
+    if job.status == "queued":
+        for i, item in enumerate(list(_infer_queue._queue)):
+            if item[0] == job_id:
+                queue_position = i + 1
+                break
+
+    return {
+        "job_id": job.job_id,
+        "status": job.status,
+        "queue_position": queue_position,
+        "created_at": job.created_at.isoformat(),
+        "result": job.result,
+        "error": job.error,
+    }
 
 
 # =============================================================================

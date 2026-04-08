@@ -1,17 +1,17 @@
-import os
-import io
-import gc
-import uuid
-import shutil
 import asyncio
-import base64
-import random
-import torch
-import tempfile
+import datetime
+import gc
 import logging
 import logging.handlers
-import datetime
-import numpy as np
+import os
+import pynvml
+import random
+import shutil
+import time
+import torch
+import tempfile
+import uuid
+from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional
 from PIL import Image
 
@@ -20,7 +20,6 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
-import traceback
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -86,8 +85,14 @@ class HealthResponse(BaseModel):
     status: str
     device: str = Field(description="'cuda' 或 'cpu'")
     gpu_busy: bool = Field(description="GPU Semaphore 是否鎖定中（是否有推論正在執行）")
-    queue_size: int = Field(description="目前等待中的請求數量")
-    queue_capacity: int = Field(description="Queue 最大容量（超過回 429）")
+    queues: dict = Field(description="各 model queue 的 size / capacity")
+    active_jobs: int = Field(description="job store 中的 job 數量")
+
+
+class JobSubmitResponse(BaseModel):
+    job_id: str
+    status: str = Field(description="Always 'queued' on successful submit")
+    queue_position: int = Field(description="1-based position in the model's queue")
 
 class Text2ImgResponse(BaseModel):
     status: str
@@ -165,70 +170,162 @@ DTYPE = torch.bfloat16 if DEVICE == "cuda" else torch.float32
 MAX_SEED = 2147483647
 
 # ---------------------------------------------------------------------------
-# GPU request queue
-#
-# Replaces the previous asyncio.Lock() pattern.
-# maxsize=3  → max wait ~6 min  (each inference ~120s)
-# INFERENCE_TIMEOUT < Nginx proxy_read_timeout (420s)
-#
-# Flow:
-#   endpoint → _submit_to_gpu_worker() → _infer_queue
-#                                              ↓
-#                               _gpu_worker_loop (single worker)
-#                                   async with _gpu_semaphore (1)
-#                                       run_in_threadpool(sync_fn)
+# Job store
 # ---------------------------------------------------------------------------
-QUEUE_MAX_SIZE = 3
-INFERENCE_TIMEOUT = 390.0   # seconds; Nginx proxy_read_timeout = 420s
+@dataclass
+class JobRecord:
+    job_id: str
+    status: str          # "queued" | "processing" | "completed" | "failed"
+    created_at: datetime.datetime
+    result: Optional[Any] = None
+    error: Optional[dict] = None
+    output_dir: Optional[str] = None
 
-_infer_queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX_SIZE)
+_jobs: dict[str, JobRecord] = {}
+
+
+# ---------------------------------------------------------------------------
+# Sticky multi-queue dispatcher
+#
+# Three independent FIFO queues — one per model variant.  The sticky
+# dispatcher avoids unnecessary model switches while preventing starvation.
+#
+# Queue items: (request_id, sync_fn, enqueue_monotonic_time)
+# ---------------------------------------------------------------------------
+QUEUE_MAX_SIZE: int = int(os.environ.get("QUEUE_MAX_SIZE", "3"))
+
+QUEUE_CONFIGS: dict[str, dict] = {
+    "text2img": {"max_wait_s": 180},
+    "edit":     {"max_wait_s": 120},
+    "angle":    {"max_wait_s":  45},
+}
+IDLE_GRACE_S = 3.0  # seconds to wait on an empty queue before switching
+
+_queues: dict[str, asyncio.Queue] = {
+    name: asyncio.Queue(maxsize=QUEUE_MAX_SIZE) for name in QUEUE_CONFIGS
+}
 _gpu_semaphore = asyncio.Semaphore(1)
 _gpu_processing: bool = False
 
 
-async def _gpu_worker_loop() -> None:
-    """Single GPU worker: serialises all inference tasks through the Semaphore."""
+def _pick_next_queue(non_empty: dict[str, asyncio.Queue], _current: str | None) -> str:
+    """Return the name of the queue whose oldest waiting job has been waiting longest."""
+    oldest_enqueue = float("inf")
+    chosen = next(iter(non_empty))
+    for name, q in non_empty.items():
+        items = list(q._queue)
+        if items:
+            enqueue_time = items[0][2]
+            if enqueue_time < oldest_enqueue:
+                oldest_enqueue = enqueue_time
+                chosen = name
+    return chosen
+
+
+async def _sticky_dispatcher_loop() -> None:
+    """Single GPU worker that sticks to one model queue while work is available."""
     global _gpu_processing
+    current_queue_name: str | None = None
+    last_job_time: float | None = None
+
     while True:
-        future, sync_fn = await _infer_queue.get()
+        non_empty = {name: q for name, q in _queues.items() if not q.empty()}
+
+        if not non_empty:
+            await asyncio.sleep(0.05)
+            continue
+
+        # ── Queue selection ──────────────────────────────────────────────
+        if current_queue_name is None or _queues[current_queue_name].empty():
+            idle_secs = (time.monotonic() - last_job_time) if last_job_time else 0
+            should_switch = current_queue_name is None or (
+                _queues[current_queue_name].empty() and idle_secs >= IDLE_GRACE_S
+            )
+            if should_switch:
+                current_queue_name = _pick_next_queue(non_empty, current_queue_name)
+
+        # ── Starvation protection ────────────────────────────────────────
+        for name, q in non_empty.items():
+            if name == current_queue_name or q.empty():
+                continue
+            items = list(q._queue)
+            if items:
+                oldest_wait = time.monotonic() - items[0][2]
+                if oldest_wait > QUEUE_CONFIGS[name]["max_wait_s"]:
+                    current_queue_name = name
+                    break
+
+        # ── Dequeue ──────────────────────────────────────────────────────
+        try:
+            request_id, sync_fn, _ = _queues[current_queue_name].get_nowait()
+        except asyncio.QueueEmpty:
+            await asyncio.sleep(0.05)
+            continue
+
+        last_job_time = time.monotonic()
+
+        # ── Execute ──────────────────────────────────────────────────────
         async with _gpu_semaphore:
             _gpu_processing = True
+            _jobs[request_id].status = "processing"
             try:
                 result = await run_in_threadpool(sync_fn)
-                if not future.cancelled():
-                    future.set_result(result)
+                _jobs[request_id].status = "completed"
+                _jobs[request_id].result = result
             except Exception as exc:
-                if not future.cancelled():
-                    future.set_exception(exc)
+                _, error_code, message = classify_exception(exc)
+                _jobs[request_id].status = "failed"
+                _jobs[request_id].error = {"error_code": error_code, "message": message}
             finally:
                 _gpu_processing = False
-                _infer_queue.task_done()
 
 
-async def _submit_to_gpu_worker(sync_fn: Any) -> Any:
-    """Enqueue a synchronous inference callable and await its result.
+async def _submit_to_gpu_worker(
+    sync_fn: Any, queue_name: str, request_id: str, req_dir: str
+) -> int:
+    """Enqueue an inference job and return its 1-based queue position.
 
-    Raises:
-        HTTPException(429): queue is full — too many pending requests.
-        HTTPException(504): inference did not finish within INFERENCE_TIMEOUT.
+    Raises HTTPException(429) if the named queue is full.
+    Creates a JobRecord in _jobs with status='queued'.
     """
-    if _infer_queue.full():
+    q = _queues[queue_name]
+    if q.full():
         raise HTTPException(
             status_code=429,
             detail={"error_code": "QUEUE_FULL", "message": "Server busy, please retry later"},
             headers={"Retry-After": "30"},
         )
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future = loop.create_future()
-    await _infer_queue.put((future, sync_fn))
-    try:
-        return await asyncio.wait_for(asyncio.shield(future), timeout=INFERENCE_TIMEOUT)
-    except asyncio.TimeoutError:
-        future.cancel()
+    if not _check_vram_available(limit_gb=88.0):
         raise HTTPException(
-            status_code=504,
-            detail={"error_code": "INFERENCE_TIMEOUT", "message": "Inference timed out"},
+            status_code=503,
+            detail={"error_code": "VRAM_LIMIT_EXCEEDED", "message": "GPU memory limit reached, please retry later"},
+            headers={"Retry-After": "30"},
         )
+    _jobs[request_id] = JobRecord(
+        job_id=request_id,
+        status="queued",
+        created_at=datetime.datetime.now(),
+        output_dir=req_dir,
+    )
+    await q.put((request_id, sync_fn, time.monotonic()))
+    return q.qsize()
+
+
+async def _cleanup_loop() -> None:
+    """Periodically delete completed/failed jobs older than 90 minutes."""
+    while True:
+        await asyncio.sleep(30 * 60)
+        cutoff = datetime.datetime.now() - datetime.timedelta(minutes=90)
+        to_delete = [
+            jid for jid, job in list(_jobs.items())
+            if job.status in ("completed", "failed") and job.created_at < cutoff
+        ]
+        for jid in to_delete:
+            job = _jobs.pop(jid, None)
+            if job and job.output_dir:
+                shutil.rmtree(job.output_dir, ignore_errors=True)
+        if to_delete:
+            logger.info(f"[TTL Cleanup] Removed {len(to_delete)} expired job(s)")
 
 
 # --- 2. 輔助函式與資料結構 ---
@@ -249,6 +346,18 @@ def flush_gpu():
         torch.cuda.synchronize()  # wait for all CUDA kernels to finish
         torch.cuda.empty_cache()
     log_gpu_memory("after flush")
+
+
+def _check_vram_available(limit_gb: float) -> bool:
+    """Return True if used VRAM on GPU 0 is below limit_gb. Fail-open on errors."""
+    try:
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        used_gb = info.used / 1024 ** 3
+        return used_gb < limit_gb
+    except Exception:
+        return True  # nvml unavailable — let the request through
 
 
 class _ModelCache:
@@ -422,8 +531,9 @@ ASPECT_RATIOS = {
 
 @app.on_event("startup")
 async def _start_gpu_worker():
-    asyncio.create_task(_gpu_worker_loop())
-    logger.info(f"GPU worker started (queue maxsize={QUEUE_MAX_SIZE}, timeout={INFERENCE_TIMEOUT}s)")
+    asyncio.create_task(_sticky_dispatcher_loop())
+    asyncio.create_task(_cleanup_loop())
+    logger.info(f"Sticky dispatcher started (queues={list(QUEUE_CONFIGS)}, maxsize={QUEUE_MAX_SIZE})")
 
 @app.on_event("shutdown")
 async def cleanup():
@@ -441,8 +551,11 @@ async def health_check():
         "status": "ok",
         "device": DEVICE,
         "gpu_busy": _gpu_processing,
-        "queue_size": _infer_queue.qsize(),
-        "queue_capacity": QUEUE_MAX_SIZE,
+        "queues": {
+            name: {"size": q.qsize(), "capacity": QUEUE_MAX_SIZE}
+            for name, q in _queues.items()
+        },
+        "active_jobs": len(_jobs),
     }
 
 
@@ -450,7 +563,7 @@ async def health_check():
 # MODEL 1: Text-to-Image (Text -> Image)
 # =============================================================================
 
-@app.post("/text2img", response_model=Text2ImgResponse, responses=GPU_ERROR_RESPONSES)
+@app.post("/text2img", response_model=JobSubmitResponse, responses=GPU_ERROR_RESPONSES)
 @_limiter.limit("15/minute")
 async def text_to_image(
     request: Request,
@@ -506,43 +619,32 @@ async def text_to_image(
                 paths.append(path)
                 del image
 
-            return paths, seeds
+            urls = [f"/download/{request_id}/output_{i}.png" for i in range(len(paths))]
+            return {
+                "status": "success",
+                "request_id": request_id,
+                "urls": urls,
+                "seeds": seeds,
+            }
 
         except Exception:
             _model_cache.evict()
             raise
 
     try:
-        output_paths, used_seeds = await _submit_to_gpu_worker(run_inference)
-        urls = [f"/download/{request_id}/output_{i}.png" for i in range(len(output_paths))]
-        logger.info(f"[Text2Img] id={request_id} done, {len(urls)} image(s)")
-        return {
-            "status": "success",
-            "request_id": request_id,
-            "urls": urls,
-            "seeds": used_seeds
-        }
+        queue_pos = await _submit_to_gpu_worker(run_inference, "text2img", request_id, req_dir)
     except HTTPException:
+        shutil.rmtree(req_dir, ignore_errors=True)
         raise
-    except Exception as e:
-        status, error_code, message = classify_exception(e)
-        logger.error(f"[{error_code}] id={request_id} {type(e).__name__}: {e}")
-        traceback.print_exc()
-        if error_code == "GPU_OOM":
-            flush_gpu()
-        headers = {"Retry-After": "30"} if status == 503 else {}
-        raise HTTPException(
-            status_code=status,
-            detail={"error_code": error_code, "message": message},
-            headers=headers,
-        )
+    logger.info(f"[Text2Img] id={request_id} queued at position {queue_pos}")
+    return {"job_id": request_id, "status": "queued", "queue_position": queue_pos}
 
 
 # =============================================================================
 # MODEL 2: Edit (Image + Prompt -> Image)
 # =============================================================================
 
-@app.post("/edit", response_model=EditResponse, responses=GPU_ERROR_RESPONSES)
+@app.post("/edit", response_model=JobSubmitResponse, responses=GPU_ERROR_RESPONSES)
 @_limiter.limit("15/minute")
 async def edit_image(
     request: Request,
@@ -603,44 +705,33 @@ async def edit_image(
                 del output
 
             del img_obj
-            return paths, seeds
+            result_urls = [f"/download/{request_id}/result_{i}.png" for i in range(len(paths))]
+            return {
+                "status": "success",
+                "request_id": request_id,
+                "input_url": f"/download/{request_id}/input.png",
+                "result_urls": result_urls,
+                "seeds": seeds,
+            }
 
         except Exception:
             _model_cache.evict()
             raise
 
     try:
-        output_paths, used_seeds = await _submit_to_gpu_worker(run_inference)
-        result_urls = [f"/download/{request_id}/result_{i}.png" for i in range(len(output_paths))]
-        logger.info(f"[Edit] id={request_id} done, {len(result_urls)} image(s)")
-        return {
-            "status": "success",
-            "request_id": request_id,
-            "input_url": f"/download/{request_id}/input.png",
-            "result_urls": result_urls,
-            "seeds": used_seeds
-        }
+        queue_pos = await _submit_to_gpu_worker(run_inference, "edit", request_id, req_dir)
     except HTTPException:
+        shutil.rmtree(req_dir, ignore_errors=True)
         raise
-    except Exception as e:
-        status, error_code, message = classify_exception(e)
-        logger.error(f"[{error_code}] id={request_id} {type(e).__name__}: {e}")
-        traceback.print_exc()
-        if error_code == "GPU_OOM":
-            flush_gpu()
-        headers = {"Retry-After": "30"} if status == 503 else {}
-        raise HTTPException(
-            status_code=status,
-            detail={"error_code": error_code, "message": message},
-            headers=headers,
-        )
+    logger.info(f"[Edit] id={request_id} queued at position {queue_pos}")
+    return {"job_id": request_id, "status": "queued", "queue_position": queue_pos}
 
 
 # =============================================================================
 # MODEL 2: Edit Multi (Multiple Images + 1 Prompt)
 # =============================================================================
 
-@app.post("/edit-multi", response_model=EditMultiResponse, responses=GPU_ERROR_RESPONSES)
+@app.post("/edit-multi", response_model=JobSubmitResponse, responses=GPU_ERROR_RESPONSES)
 @_limiter.limit("15/minute")
 async def edit_multi_images(
     request: Request,
@@ -704,43 +795,32 @@ async def edit_multi_images(
             output_filename = "result_stitched.png"
             save_image(output_stitched, req_dir, output_filename)
             del output_stitched
-            return [f"/download/{request_id}/{output_filename}"]
+            return {
+                "status": "success",
+                "request_id": request_id,
+                "count": len(input_urls),
+                "inputs": input_urls,
+                "results": [f"/download/{request_id}/{output_filename}"],
+            }
 
         except Exception:
             _model_cache.evict()
             raise
 
     try:
-        result_urls = await _submit_to_gpu_worker(run_inference)
-        logger.info(f"[Edit-Multi] id={request_id} done")
-        return {
-            "status": "success",
-            "request_id": request_id,
-            "count": len(files),
-            "inputs": input_urls,
-            "results": result_urls
-        }
+        queue_pos = await _submit_to_gpu_worker(run_inference, "edit", request_id, req_dir)
     except HTTPException:
+        shutil.rmtree(req_dir, ignore_errors=True)
         raise
-    except Exception as e:
-        status, error_code, message = classify_exception(e)
-        logger.error(f"[{error_code}] id={request_id} {type(e).__name__}: {e}")
-        traceback.print_exc()
-        if error_code == "GPU_OOM":
-            flush_gpu()
-        headers = {"Retry-After": "30"} if status == 503 else {}
-        raise HTTPException(
-            status_code=status,
-            detail={"error_code": error_code, "message": message},
-            headers=headers,
-        )
+    logger.info(f"[Edit-Multi] id={request_id} queued at position {queue_pos}")
+    return {"job_id": request_id, "status": "queued", "queue_position": queue_pos}
 
 
 # =============================================================================
 # MODEL 3: Angle (Image + Angle -> Image)
 # =============================================================================
 
-@app.post("/angle", response_model=AngleResponse, responses=GPU_ERROR_RESPONSES)
+@app.post("/angle", response_model=JobSubmitResponse, responses=GPU_ERROR_RESPONSES)
 @_limiter.limit("15/minute")
 async def change_angle(
     request: Request,
@@ -825,35 +905,58 @@ async def change_angle(
                 del out_img
 
             del img_obj
-            return results
+            return {
+                "status": "success",
+                "request_id": request_id,
+                "input_url": f"/download/{request_id}/input.png",
+                "results": results,
+            }
 
         except Exception:
             _model_cache.evict()
             raise
 
     try:
-        results = await _submit_to_gpu_worker(run_inference)
-        logger.info(f"[Angle] id={request_id} done, views={list(results.keys())}")
-        return {
-            "status": "success",
-            "request_id": request_id,
-            "input_url": f"/download/{request_id}/input.png",
-            "results": results
-        }
+        queue_pos = await _submit_to_gpu_worker(run_inference, "angle", request_id, req_dir)
     except HTTPException:
+        shutil.rmtree(req_dir, ignore_errors=True)
         raise
-    except Exception as e:
-        status, error_code, message = classify_exception(e)
-        logger.error(f"[{error_code}] id={request_id} {type(e).__name__}: {e}")
-        traceback.print_exc()
-        if error_code == "GPU_OOM":
-            flush_gpu()
-        headers = {"Retry-After": "30"} if status == 503 else {}
+    logger.info(f"[Angle] id={request_id} queued at position {queue_pos}")
+    return {"job_id": request_id, "status": "queued", "queue_position": queue_pos}
+
+
+# =============================================================================
+# Jobs: polling endpoint
+# =============================================================================
+
+@app.get("/jobs/{job_id}")
+async def get_job_status(job_id: str):
+    """Poll for job status. Returns 404 if job_id is unknown or has expired."""
+    job = _jobs.get(job_id)
+    if job is None:
         raise HTTPException(
-            status_code=status,
-            detail={"error_code": error_code, "message": message},
-            headers=headers,
+            status_code=404,
+            detail={"error_code": "JOB_NOT_FOUND", "message": f"Job {job_id} not found or expired"},
         )
+
+    queue_position = None
+    if job.status == "queued":
+        for q in _queues.values():
+            for i, item in enumerate(list(q._queue)):
+                if item[0] == job_id:
+                    queue_position = i + 1
+                    break
+            if queue_position is not None:
+                break
+
+    return {
+        "job_id": job.job_id,
+        "status": job.status,
+        "queue_position": queue_position,
+        "created_at": job.created_at.isoformat(),
+        "result": job.result,
+        "error": job.error,
+    }
 
 
 # =============================================================================

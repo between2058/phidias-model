@@ -165,7 +165,9 @@ import gc  # 引入 garbage collection
 import numpy as np
 import torch # 引入 torch 以控制顯存
 import asyncio
-from typing import Any, List
+import time
+from dataclasses import dataclass
+from typing import Any, List, Optional
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -174,6 +176,7 @@ from slowapi import Limiter
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
+import pynvml
 from pydantic import BaseModel, Field
 import uvicorn
 import traceback
@@ -250,6 +253,18 @@ def log_gpu_memory(label: str) -> None:
         reserved  = torch.cuda.memory_reserved()  / 1024**3
         logger.info(f"GPU memory [{label}]: allocated={allocated:.2f} GB  reserved={reserved:.2f} GB")
 
+
+def _check_vram_available(limit_gb: float) -> bool:
+    """Return True if used VRAM on GPU 0 is below limit_gb. Fail-open on errors."""
+    try:
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        used_gb = info.used / 1024 ** 3
+        return used_gb < limit_gb
+    except Exception:
+        return True  # nvml unavailable — let the request through
+
 # --- Response Schemas ---
 
 class HealthResponse(BaseModel):
@@ -258,6 +273,7 @@ class HealthResponse(BaseModel):
     gpu_busy: bool = Field(description="GPU Semaphore 是否鎖定中（是否有推論正在執行）")
     queue_size: int = Field(description="目前等待中的請求數量")
     queue_capacity: int = Field(description="Queue 最大容量（超過回 429）")
+    active_jobs: int = Field(description="job store 中的 job 數量")
 
 class SegmentResponse(BaseModel):
     segmented_glb: str = Field(description="分割結果 GLB 的下載路徑，傳入 GET /download/{request_id}/{file_name}")
@@ -307,14 +323,24 @@ SUPPORTED_MESH_EXTENSIONS = {'.glb', '.ply', '.obj'}
 # 注意：我們移除了全域變數 auto_mask_model，因為我们要每次請求都重新建立並銷毀
 
 # ---------------------------------------------------------------------------
-# GPU request queue
-#
-# p3sam previously had no concurrency control — this adds serialisation.
-# maxsize=5  → max wait ~5 min  (each inference ~60s)
-# INFERENCE_TIMEOUT < Nginx proxy_read_timeout (360s)
+# Job store
 # ---------------------------------------------------------------------------
-QUEUE_MAX_SIZE = 5
-INFERENCE_TIMEOUT = 330.0   # seconds; Nginx proxy_read_timeout = 360s
+@dataclass
+class JobRecord:
+    job_id: str
+    status: str          # "queued" | "processing" | "completed" | "failed"
+    created_at: datetime.datetime
+    result: Optional[Any] = None
+    error: Optional[dict] = None
+    output_dir: Optional[str] = None
+
+_jobs: dict[str, JobRecord] = {}
+
+
+# ---------------------------------------------------------------------------
+# GPU request queue (single queue — P3SAM has one model)
+# ---------------------------------------------------------------------------
+QUEUE_MAX_SIZE: int = int(os.environ.get("QUEUE_MAX_SIZE", "5"))
 
 _infer_queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX_SIZE)
 _gpu_semaphore = asyncio.Semaphore(1)
@@ -325,27 +351,28 @@ async def _gpu_worker_loop() -> None:
     """Single GPU worker: serialises all inference tasks through the Semaphore."""
     global _gpu_processing
     while True:
-        future, sync_fn = await _infer_queue.get()
+        job_id, sync_fn = await _infer_queue.get()
         async with _gpu_semaphore:
             _gpu_processing = True
+            _jobs[job_id].status = "processing"
             try:
                 result = await run_in_threadpool(sync_fn)
-                if not future.cancelled():
-                    future.set_result(result)
+                _jobs[job_id].status = "completed"
+                _jobs[job_id].result = result
             except Exception as exc:
-                if not future.cancelled():
-                    future.set_exception(exc)
+                sc, error_code, message = classify_exception(exc)
+                _jobs[job_id].status = "failed"
+                _jobs[job_id].error = {"error_code": error_code, "message": message}
             finally:
                 _gpu_processing = False
                 _infer_queue.task_done()
 
 
-async def _submit_to_gpu_worker(sync_fn: Any) -> Any:
-    """Enqueue a synchronous inference callable and await its result.
+async def _submit_to_gpu_worker(sync_fn: Any, request_id: str, req_dir: str) -> int:
+    """Enqueue an inference job and return its 1-based queue position.
 
-    Raises:
-        HTTPException(429): queue is full — too many pending requests.
-        HTTPException(504): inference did not finish within INFERENCE_TIMEOUT.
+    Raises HTTPException(429) if the queue is full.
+    Creates a JobRecord in _jobs with status='queued'.
     """
     if _infer_queue.full():
         raise HTTPException(
@@ -353,17 +380,37 @@ async def _submit_to_gpu_worker(sync_fn: Any) -> Any:
             detail={"error_code": "QUEUE_FULL", "message": "Server busy, please retry later"},
             headers={"Retry-After": "30"},
         )
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future = loop.create_future()
-    await _infer_queue.put((future, sync_fn))
-    try:
-        return await asyncio.wait_for(asyncio.shield(future), timeout=INFERENCE_TIMEOUT)
-    except asyncio.TimeoutError:
-        future.cancel()
+    if not _check_vram_available(limit_gb=40.0):
         raise HTTPException(
-            status_code=504,
-            detail={"error_code": "INFERENCE_TIMEOUT", "message": "Inference timed out"},
+            status_code=503,
+            detail={"error_code": "VRAM_LIMIT_EXCEEDED", "message": "GPU memory limit reached, please retry later"},
+            headers={"Retry-After": "30"},
         )
+    _jobs[request_id] = JobRecord(
+        job_id=request_id,
+        status="queued",
+        created_at=datetime.datetime.now(),
+        output_dir=req_dir,
+    )
+    await _infer_queue.put((request_id, sync_fn))
+    return _infer_queue.qsize()
+
+
+async def _cleanup_loop() -> None:
+    """Periodically delete completed/failed jobs older than 90 minutes."""
+    while True:
+        await asyncio.sleep(30 * 60)
+        cutoff = datetime.datetime.now() - datetime.timedelta(minutes=90)
+        to_delete = [
+            jid for jid, job in list(_jobs.items())
+            if job.status in ("completed", "failed") and job.created_at < cutoff
+        ]
+        for jid in to_delete:
+            job = _jobs.pop(jid, None)
+            if job and job.output_dir:
+                shutil.rmtree(job.output_dir, ignore_errors=True)
+        if to_delete:
+            logger.info(f"[TTL Cleanup] Removed {len(to_delete)} expired job(s)")
 
 def set_seed(seed: int):
     """全局設定所有隨機種子，確保結果可重現"""
@@ -536,7 +583,8 @@ _model_cache = _ModelCache()
 @app.on_event("startup")
 async def _start_gpu_worker():
     asyncio.create_task(_gpu_worker_loop())
-    logger.info(f"GPU worker started (queue maxsize={QUEUE_MAX_SIZE}, timeout={INFERENCE_TIMEOUT}s)")
+    asyncio.create_task(_cleanup_loop())
+    logger.info(f"GPU worker started (queue maxsize={QUEUE_MAX_SIZE})")
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -547,10 +595,11 @@ async def health_check():
         "gpu_busy": _gpu_processing,
         "queue_size": _infer_queue.qsize(),
         "queue_capacity": QUEUE_MAX_SIZE,
+        "active_jobs": len(_jobs),
     }
 
 
-@app.post("/segment", response_model=SegmentResponse, responses=GPU_ERROR_RESPONSES)
+@app.post("/segment", responses=GPU_ERROR_RESPONSES)
 @_limiter.limit("15/minute")
 async def segment_3d(
     request: Request,
@@ -629,9 +678,9 @@ async def segment_3d(
         if decimation_applied:
             effective_clean_mesh = False
 
-        # 3. Submit GPU work (model load + inference + label transfer) to the queue.
-        #    All GPU-bound work is consolidated into a single sync function so the
-        #    Semaphore is held for the entire duration.
+        # 3. Build sync function: GPU inference + GLB export (runs inside threadpool).
+        #    Everything that depends on face_ids / export_mesh is consolidated here
+        #    so the job result is the complete response dict.
         def run_inference_sync():
             cache_key = (point_num, prompt_num, threshold, post_process)
             try:
@@ -662,53 +711,59 @@ async def segment_3d(
 
                 if decimation_applied:
                     _face_ids = transfer_labels(mesh, inference_mesh, _face_ids)
-                    return _face_ids, mesh
+                    export_mesh = mesh
                 else:
-                    return _face_ids, _final_mesh
+                    export_mesh = _final_mesh
+
+                # GLB export (CPU work, consolidated here so result dict is complete)
+                unique_ids = np.unique(_face_ids)
+                part_ids = [int(uid) for uid in unique_ids if uid >= 0]
+                num_parts = len(part_ids)
+
+                if has_texture:
+                    scene = trimesh.Scene()
+                    for part_id in part_ids:
+                        face_mask = np.where(_face_ids == part_id)[0]
+                        sub = export_mesh.submesh([face_mask], append=True)
+                        scene.add_geometry(sub, node_name=f"part_{part_id}")
+                    scene.export(output_glb_path)
+                    logger.info(f"Exported {num_parts} textured parts (UV preserved).")
+                else:
+                    rng = np.random.default_rng(seed)
+                    color_map = {
+                        uid: rng.integers(30, 230, size=3, dtype=np.uint8)
+                        for uid in part_ids
+                    }
+                    face_colors = np.array(
+                        [color_map[fid] if fid >= 0 else [64, 64, 64] for fid in _face_ids],
+                        dtype=np.uint8,
+                    )
+                    mesh_out = export_mesh.copy()
+                    mesh_out.visual.face_colors = face_colors
+                    mesh_out.export(output_glb_path)
+                    logger.info(f"Exported {num_parts} color-coded parts (no texture).")
+
+                return {
+                    "segmented_glb": f"/download/{request_id}/segmented_output_parts.glb",
+                    "request_id": request_id,
+                    "num_parts": num_parts,
+                    "texture_preserved": has_texture,
+                    "decimation_applied": decimation_applied,
+                    "original_faces": original_faces_count,
+                    "decimated_faces": decimated_faces_count,
+                }
 
             except Exception:
                 _model_cache.evict()
                 raise
 
-        face_ids, export_mesh = await _submit_to_gpu_worker(run_inference_sync)
-
-        # 4. Export GLB (CPU — outside queue)
-        unique_ids = np.unique(face_ids)
-        part_ids = [int(uid) for uid in unique_ids if uid >= 0]
-        num_parts = len(part_ids)
-
-        if has_texture:
-            scene = trimesh.Scene()
-            for part_id in part_ids:
-                face_mask = np.where(face_ids == part_id)[0]
-                sub = export_mesh.submesh([face_mask], append=True)
-                scene.add_geometry(sub, node_name=f"part_{part_id}")
-            scene.export(output_glb_path)
-            logger.info(f"Exported {num_parts} textured parts (UV preserved).")
-        else:
-            rng = np.random.default_rng(seed)
-            color_map = {
-                uid: rng.integers(30, 230, size=3, dtype=np.uint8)
-                for uid in part_ids
-            }
-            face_colors = np.array(
-                [color_map[fid] if fid >= 0 else [64, 64, 64] for fid in face_ids],
-                dtype=np.uint8,
-            )
-            mesh_out = export_mesh.copy()
-            mesh_out.visual.face_colors = face_colors
-            mesh_out.export(output_glb_path)
-            logger.info(f"Exported {num_parts} color-coded parts (no texture).")
-
-        return {
-            "segmented_glb": f"/download/{request_id}/segmented_output_parts.glb",
-            "request_id": request_id,
-            "num_parts": num_parts,
-            "texture_preserved": has_texture,
-            "decimation_applied": decimation_applied,
-            "original_faces": original_faces_count,
-            "decimated_faces": decimated_faces_count,
-        }
+        try:
+            queue_pos = await _submit_to_gpu_worker(run_inference_sync, request_id, job_dir)
+        except HTTPException:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
+        logger.info(f"[Segment] id={request_id} queued at position {queue_pos}")
+        return {"job_id": request_id, "status": "queued", "queue_position": queue_pos}
 
     except HTTPException:
         raise
@@ -722,6 +777,33 @@ async def segment_3d(
             detail={"error_code": error_code, "message": message},
             headers=headers,
         )
+
+@app.get("/jobs/{job_id}")
+async def get_job_status(job_id: str):
+    """Poll for job status. Returns 404 if job_id is unknown or has expired."""
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "JOB_NOT_FOUND", "message": f"Job {job_id} not found or expired"},
+        )
+
+    queue_position = None
+    if job.status == "queued":
+        for i, item in enumerate(list(_infer_queue._queue)):
+            if item[0] == job_id:
+                queue_position = i + 1
+                break
+
+    return {
+        "job_id": job.job_id,
+        "status": job.status,
+        "queue_position": queue_position,
+        "created_at": job.created_at.isoformat(),
+        "result": job.result,
+        "error": job.error,
+    }
+
 
 @app.get("/download/{request_id}/{file_name}")
 @_limiter.limit("120/minute")

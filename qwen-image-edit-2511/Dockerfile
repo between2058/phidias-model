@@ -118,8 +118,8 @@ RUN pip install --no-cache-dir \
 # torch / torchvision are intentionally excluded from requirements-api.txt
 # to prevent pip from overwriting the cu126 wheels with CPU-only wheels.
 # =============================================================================
-COPY requirements-api.txt .
-RUN pip install --no-cache-dir -r requirements-api.txt
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
 # =============================================================================
 # Application source
