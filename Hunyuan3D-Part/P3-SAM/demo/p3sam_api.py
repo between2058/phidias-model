@@ -156,6 +156,17 @@
 # if __name__ == "__main__":
 #     uvicorn.run(app, host="0.0.0.0", port=5001)
 import os
+
+# Must be set before importing torch — switches CUDA allocator to expandable
+# segments (VMM-backed), which allows much finer-grained memory return to the
+# driver after empty_cache().  Without this, PyTorch holds large fixed-size
+# pool blocks that cannot be partially released, causing nvidia-smi to show
+# far more VRAM used than torch.cuda.memory_allocated() reports.
+os.environ.setdefault(
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "expandable_segments:True,max_split_size_mb:512",
+)
+
 import random
 import shutil
 import tempfile
@@ -248,10 +259,45 @@ logger = _setup_logging()
 
 
 def log_gpu_memory(label: str) -> None:
-    if torch.cuda.is_available():
-        allocated = torch.cuda.memory_allocated() / 1024**3
-        reserved  = torch.cuda.memory_reserved()  / 1024**3
-        logger.info(f"GPU memory [{label}]: allocated={allocated:.2f} GB  reserved={reserved:.2f} GB")
+    if not torch.cuda.is_available():
+        return
+    alloc = torch.cuda.memory_allocated() / 1024**3
+    rsvd  = torch.cuda.memory_reserved()  / 1024**3
+    try:
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        info   = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        driver = info.used / 1024**3
+    except Exception:
+        driver = -1.0
+    logger.info(
+        f"GPU memory [{label}]: "
+        f"torch_alloc={alloc:.2f} GB  "
+        f"torch_rsvd={rsvd:.2f} GB  "
+        f"driver_used={driver:.2f} GB"
+    )
+
+
+def flush_gpu() -> None:
+    """Clear cuBLAS/cuDNN workspaces and return free blocks to the driver.
+
+    empty_cache() alone only reclaims PyTorch's allocator cache.
+    _cuda_clearCublasWorkspaces() additionally clears the workspace memory
+    that cuBLAS allocates directly from the driver — the primary source of
+    accumulating VRAM across repeated inference calls.
+    """
+    gc.collect()
+    gc.collect()
+    if not torch.cuda.is_available():
+        return
+    torch.cuda.synchronize()
+    try:
+        torch._C._cuda_clearCublasWorkspaces()
+    except Exception:
+        pass
+    torch.cuda.empty_cache()
+    torch.cuda.empty_cache()  # second pass after cuBLAS blocks are returned
+    log_gpu_memory("after flush")
 
 
 def _check_vram_available(limit_gb: float) -> bool:
@@ -525,18 +571,14 @@ GPU_ERROR_RESPONSES = {
 }
 
 def release_model_memory(model):
-    """
-    強制釋放模型佔用的 CPU 和 GPU 記憶體。
+    """強制釋放模型佔用的 CPU 和 GPU 記憶體。
+
     即使清理過程本身發生例外也不會向上拋出，確保 finally 區塊不會二次崩潰。
     """
     logger.info("Cleaning up GPU memory...")
     try:
         del model
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            torch.cuda.ipc_collect()
-        log_gpu_memory("after flush")
+        flush_gpu()
         logger.info("GPU memory released.")
     except Exception as cleanup_err:
         logger.warning(f"GPU memory cleanup failed (non-critical): {type(cleanup_err).__name__}: {cleanup_err}")
@@ -758,6 +800,7 @@ async def segment_3d(
                     mesh_out.export(output_glb_path)
                     logger.info(f"Exported {num_parts} color-coded parts (no texture).")
 
+                flush_gpu()
                 return {
                     "segmented_glb": f"/download/{request_id}/segmented_output_parts.glb",
                     "request_id": request_id,
