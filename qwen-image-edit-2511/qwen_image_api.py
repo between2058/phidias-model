@@ -4,6 +4,17 @@ import gc
 import logging
 import logging.handlers
 import os
+
+# Must be set before importing torch — switches CUDA allocator to expandable
+# segments (VMM-backed), which allows much finer-grained memory return to the
+# driver after empty_cache().  Without this, PyTorch holds large fixed-size
+# pool blocks that cannot be partially released, causing the ~38 GB gap
+# between torch.cuda.memory_allocated() and nvidia-smi.
+os.environ.setdefault(
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "expandable_segments:True,max_split_size_mb:512",
+)
+
 import pynvml
 import random
 import shutil
@@ -331,20 +342,50 @@ async def _cleanup_loop() -> None:
 # --- 2. 輔助函式與資料結構 ---
 
 def log_gpu_memory(label: str):
-    """記錄目前 GPU 記憶體用量，方便事後追查洩漏。"""
+    """記錄目前 GPU 記憶體用量。
+
+    torch_alloc  = PyTorch tensor 實際佔用
+    torch_rsvd   = PyTorch allocator 向 driver 保留的總量（含 free block cache）
+    driver_used  = driver-level 實際佔用，與 nvidia-smi 一致，才是真實數字
+    """
     if DEVICE != "cuda":
         return
     alloc = torch.cuda.memory_allocated() / 1024**3
     rsvd  = torch.cuda.memory_reserved()  / 1024**3
-    logger.info(f"GPU memory [{label}]: allocated={alloc:.2f} GB  reserved={rsvd:.2f} GB")
+    try:
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        info   = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        driver = info.used / 1024**3
+    except Exception:
+        driver = -1.0
+    logger.info(
+        f"GPU memory [{label}]: "
+        f"torch_alloc={alloc:.2f} GB  "
+        f"torch_rsvd={rsvd:.2f} GB  "
+        f"driver_used={driver:.2f} GB"
+    )
 
 def flush_gpu():
-    """強制清理 GPU 記憶體"""
+    """強制清理 GPU 記憶體，包含 cuBLAS/cuDNN workspace。
+
+    empty_cache() 只能歸還 PyTorch allocator 的 free block cache。
+    _cuda_clearCublasWorkspaces() 才能清掉 cuBLAS 自己向 driver 申請的
+    workspace，這是多次 inference 後 nvidia-smi 持續攀高的主因。
+    """
     gc.collect()
     gc.collect()  # second pass handles circular references
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()  # wait for all CUDA kernels to finish
-        torch.cuda.empty_cache()
+    if not torch.cuda.is_available():
+        return
+    torch.cuda.synchronize()
+    try:
+        torch._C._cuda_clearCublasWorkspaces()
+    except Exception:
+        pass
+    torch.cuda.empty_cache()
+    # Second pass: clearCublasWorkspaces frees blocks back to PyTorch allocator;
+    # a second empty_cache() returns those blocks to the driver.
+    torch.cuda.empty_cache()
     log_gpu_memory("after flush")
 
 
@@ -639,6 +680,7 @@ async def text_to_image(
                 del image
 
             urls = [f"/download/{request_id}/output_{i}.png" for i in range(len(paths))]
+            flush_gpu()
             return {
                 "status": "success",
                 "request_id": request_id,
@@ -739,6 +781,7 @@ async def edit_image(
 
             del img_obj
             result_urls = [f"/download/{request_id}/result_{i}.png" for i in range(len(paths))]
+            flush_gpu()
             return {
                 "status": "success",
                 "request_id": request_id,
@@ -841,6 +884,7 @@ async def edit_multi_images(
                     f"current_after={curr_gb:.2f} GB"
                 )
             del output_stitched
+            flush_gpu()
             return {
                 "status": "success",
                 "request_id": request_id,
@@ -969,6 +1013,7 @@ async def change_angle(
                 del out_img
 
             del img_obj
+            flush_gpu()
             return {
                 "status": "success",
                 "request_id": request_id,
