@@ -695,6 +695,10 @@ async def segment_3d(
                     )
                     _model_cache.put(cache_key, _model)
 
+                model_vram_gb = torch.cuda.memory_allocated() / 1024**3 if torch.cuda.is_available() else 0.0
+                if torch.cuda.is_available():
+                    torch.cuda.reset_peak_memory_stats()
+
                 set_seed(seed)
                 logger.info("P3SAM model start segmentation.")
                 _aabb, _face_ids, _final_mesh = _model.predict_aabb(
@@ -708,6 +712,17 @@ async def segment_3d(
                     is_parallel=False,
                 )
                 logger.info("Segmentation done.")
+
+                if torch.cuda.is_available():
+                    peak_gb = torch.cuda.max_memory_allocated() / 1024**3
+                    curr_gb = torch.cuda.memory_allocated() / 1024**3
+                    logger.info(
+                        f"GPU memory [segmentation done]: "
+                        f"model_weights={model_vram_gb:.2f} GB  "
+                        f"inference_peak={peak_gb:.2f} GB  "
+                        f"inference_overhead={peak_gb - model_vram_gb:.2f} GB  "
+                        f"current_after={curr_gb:.2f} GB"
+                    )
 
                 if decimation_applied:
                     _face_ids = transfer_labels(mesh, inference_mesh, _face_ids)

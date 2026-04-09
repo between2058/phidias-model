@@ -326,6 +326,10 @@ def _build_pipeline_sync(images, request_id, output_dir, seed, simplify, texture
         ensure_model_loaded()
         app_logger.info(f"開始處理請求 {request_id}")
 
+        model_vram_gb = torch.cuda.memory_allocated() / 1024**3 if torch.cuda.is_available() else 0.0
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+
         app_logger.info(f"[Step 1] 正在執行去背與預處理... (數量: {len(images)})")
         processed_images = []
         for img in images:
@@ -351,6 +355,17 @@ def _build_pipeline_sync(images, request_id, output_dir, seed, simplify, texture
             },
             mode=multiimage_algo,
         )
+
+        if torch.cuda.is_available():
+            peak_gb = torch.cuda.max_memory_allocated() / 1024**3
+            curr_gb = torch.cuda.memory_allocated() / 1024**3
+            app_logger.info(
+                f"GPU memory [3D generation done]: "
+                f"model_weights={model_vram_gb:.2f} GB  "
+                f"inference_peak={peak_gb:.2f} GB  "
+                f"inference_overhead={peak_gb - model_vram_gb:.2f} GB  "
+                f"current_after={curr_gb:.2f} GB"
+            )
 
         video_gs = render_utils.render_video(outputs['gaussian'][0], num_frames=120)['color']
         video_gs_path = os.path.join(output_dir, "gs.mp4")

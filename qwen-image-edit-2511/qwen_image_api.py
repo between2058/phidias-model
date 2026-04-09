@@ -192,7 +192,7 @@ _jobs: dict[str, JobRecord] = {}
 #
 # Queue items: (request_id, sync_fn, enqueue_monotonic_time)
 # ---------------------------------------------------------------------------
-QUEUE_MAX_SIZE: int = int(os.environ.get("QUEUE_MAX_SIZE", "3"))
+QUEUE_MAX_SIZE: int = int(os.environ.get("QUEUE_MAX_SIZE", "9"))  # 3 concurrent + 6 queued
 
 QUEUE_CONFIGS: dict[str, dict] = {
     "text2img": {"max_wait_s": 180},
@@ -204,8 +204,15 @@ IDLE_GRACE_S = 3.0  # seconds to wait on an empty queue before switching
 _queues: dict[str, asyncio.Queue] = {
     name: asyncio.Queue(maxsize=QUEUE_MAX_SIZE) for name in QUEUE_CONFIGS
 }
-_gpu_semaphore = asyncio.Semaphore(1)
-_gpu_processing: bool = False
+MAX_CONCURRENT_JOBS: int = int(os.environ.get("MAX_CONCURRENT_JOBS", "3"))
+_gpu_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
+_gpu_processing_count: int = 0  # number of jobs currently on GPU
+
+# Conservative estimate of VRAM overhead per output image (GB).
+# Used as a pre-flight guard to avoid OOM when multiple jobs run concurrently.
+# Measured: ~7 GB/sample for single-image jobs; 8 GB adds a safety buffer.
+# Override with env var VRAM_OVERHEAD_PER_SAMPLE_GB if your GPU differs.
+VRAM_OVERHEAD_PER_SAMPLE_GB: float = float(os.environ.get("VRAM_OVERHEAD_PER_SAMPLE_GB", "8.0"))
 
 
 def _pick_next_queue(non_empty: dict[str, asyncio.Queue], _current: str | None) -> str:
@@ -224,7 +231,7 @@ def _pick_next_queue(non_empty: dict[str, asyncio.Queue], _current: str | None) 
 
 async def _sticky_dispatcher_loop() -> None:
     """Single GPU worker that sticks to one model queue while work is available."""
-    global _gpu_processing
+    global _gpu_processing_count
     current_queue_name: str | None = None
     last_job_time: float | None = None
 
@@ -266,7 +273,7 @@ async def _sticky_dispatcher_loop() -> None:
 
         # ── Execute ──────────────────────────────────────────────────────
         async with _gpu_semaphore:
-            _gpu_processing = True
+            _gpu_processing_count += 1
             _jobs[request_id].status = "processing"
             try:
                 result = await run_in_threadpool(sync_fn)
@@ -277,7 +284,7 @@ async def _sticky_dispatcher_loop() -> None:
                 _jobs[request_id].status = "failed"
                 _jobs[request_id].error = {"error_code": error_code, "message": message}
             finally:
-                _gpu_processing = False
+                _gpu_processing_count -= 1
 
 
 async def _submit_to_gpu_worker(
@@ -550,7 +557,9 @@ async def health_check():
     return {
         "status": "ok",
         "device": DEVICE,
-        "gpu_busy": _gpu_processing,
+        "gpu_busy": _gpu_processing_count > 0,
+        "gpu_active_slots": _gpu_processing_count,
+        "gpu_max_slots": MAX_CONCURRENT_JOBS,
         "queues": {
             name: {"size": q.qsize(), "capacity": QUEUE_MAX_SIZE}
             for name, q in _queues.items()
@@ -602,41 +611,52 @@ async def text_to_image(
                 log_gpu_memory("model loaded")
 
             seeds = [random.randint(0, MAX_SEED) for _ in range(num_samples)]
-            paths = []
+            generators = [torch.Generator(device=DEVICE).manual_seed(s) for s in seeds]
+
+            # Pre-flight VRAM guard: reject early instead of crashing with OOM
+            if DEVICE == "cuda":
+                free_vram_gb = torch.cuda.mem_get_info(0)[0] / 1024**3
+                required_gb = num_samples * VRAM_OVERHEAD_PER_SAMPLE_GB
+                if free_vram_gb < required_gb:
+                    raise torch.cuda.OutOfMemoryError(
+                        f"Pre-flight VRAM check failed: need ~{required_gb:.1f} GB free, "
+                        f"only {free_vram_gb:.1f} GB available"
+                    )
 
             # Baseline VRAM with model loaded (before any inference tensors)
             model_vram_gb = torch.cuda.memory_allocated() / 1024**3 if DEVICE == "cuda" else 0.0
             if DEVICE == "cuda":
                 torch.cuda.reset_peak_memory_stats()
 
-            for i, seed_i in enumerate(seeds):
-                generator = torch.Generator(device=DEVICE).manual_seed(seed_i)
-                logger.info(f"Generating image {i+1}/{num_samples} (seed={seed_i})")
-                image = pipe(
-                    prompt=prompt,
-                    negative_prompt=negative_prompt,
-                    width=width,
-                    height=height,
-                    num_inference_steps=num_steps,
-                    true_cfg_scale=cfg_scale,
-                    generator=generator
-                ).images[0]
+            logger.info(f"Generating {num_samples} image(s) in a single batch (seeds={seeds})")
+            images = pipe(
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                width=width,
+                height=height,
+                num_inference_steps=num_steps,
+                true_cfg_scale=cfg_scale,
+                generator=generators,
+                num_images_per_prompt=num_samples,
+            ).images
+
+            if DEVICE == "cuda":
+                peak_gb = torch.cuda.max_memory_allocated() / 1024**3
+                curr_gb = torch.cuda.memory_allocated() / 1024**3
+                logger.info(
+                    f"GPU memory [batch text2img {num_samples} image(s) done]: "
+                    f"model_weights={model_vram_gb:.2f} GB  "
+                    f"inference_peak={peak_gb:.2f} GB  "
+                    f"inference_overhead={peak_gb - model_vram_gb:.2f} GB  "
+                    f"current_after={curr_gb:.2f} GB"
+                )
+
+            paths = []
+            for i, image in enumerate(images):
                 path = save_image(image, req_dir, f"output_{i}.png")
                 paths.append(path)
-
-                if DEVICE == "cuda":
-                    peak_gb = torch.cuda.max_memory_allocated() / 1024**3
-                    curr_gb = torch.cuda.memory_allocated() / 1024**3
-                    logger.info(
-                        f"GPU memory [image {i+1}/{num_samples} done]: "
-                        f"model_weights={model_vram_gb:.2f} GB  "
-                        f"inference_peak={peak_gb:.2f} GB  "
-                        f"inference_overhead={peak_gb - model_vram_gb:.2f} GB  "
-                        f"current_after={curr_gb:.2f} GB"
-                    )
-                    torch.cuda.reset_peak_memory_stats()
-
                 del image
+            del images
 
             urls = [f"/download/{request_id}/output_{i}.png" for i in range(len(paths))]
             return {
@@ -707,23 +727,51 @@ async def edit_image(
 
             img_obj = Image.open(input_path).convert("RGB")
             seeds = [random.randint(0, MAX_SEED) for _ in range(num_samples)]
+            generators = [torch.Generator(device=DEVICE).manual_seed(s) for s in seeds]
+
+            # Pre-flight VRAM guard
+            if DEVICE == "cuda":
+                free_vram_gb = torch.cuda.mem_get_info(0)[0] / 1024**3
+                required_gb = num_samples * VRAM_OVERHEAD_PER_SAMPLE_GB
+                if free_vram_gb < required_gb:
+                    raise torch.cuda.OutOfMemoryError(
+                        f"Pre-flight VRAM check failed: need ~{required_gb:.1f} GB free, "
+                        f"only {free_vram_gb:.1f} GB available"
+                    )
+
+            model_vram_gb = torch.cuda.memory_allocated() / 1024**3 if DEVICE == "cuda" else 0.0
+            if DEVICE == "cuda":
+                torch.cuda.reset_peak_memory_stats()
+
+            logger.info(f"Editing {num_samples} image(s) in a single batch (seeds={seeds})")
+            outputs = pipe(
+                image=[img_obj],
+                prompt=prompt,
+                num_inference_steps=steps,
+                true_cfg_scale=cfg_scale,
+                generator=generators,
+                num_images_per_prompt=num_samples,
+            ).images
+
+            if DEVICE == "cuda":
+                peak_gb = torch.cuda.max_memory_allocated() / 1024**3
+                curr_gb = torch.cuda.memory_allocated() / 1024**3
+                logger.info(
+                    f"GPU memory [batch edit {num_samples} image(s) done]: "
+                    f"model_weights={model_vram_gb:.2f} GB  "
+                    f"inference_peak={peak_gb:.2f} GB  "
+                    f"inference_overhead={peak_gb - model_vram_gb:.2f} GB  "
+                    f"current_after={curr_gb:.2f} GB"
+                )
+
+            del img_obj
             paths = []
-            for i, seed_i in enumerate(seeds):
-                generator = torch.Generator(device=DEVICE).manual_seed(seed_i)
-                logger.info(f"Editing image {i+1}/{num_samples} (seed={seed_i})")
-                output = pipe(
-                    image=[img_obj],
-                    prompt=prompt,
-                    num_inference_steps=steps,
-                    true_cfg_scale=cfg_scale,
-                    generator=generator,
-                    num_images_per_prompt=1
-                ).images[0]
+            for i, output in enumerate(outputs):
                 path = save_image(output, req_dir, f"result_{i}.png")
                 paths.append(path)
                 del output
+            del outputs
 
-            del img_obj
             result_urls = [f"/download/{request_id}/result_{i}.png" for i in range(len(paths))]
             return {
                 "status": "success",
@@ -801,6 +849,9 @@ async def edit_multi_images(
                 log_gpu_memory("model loaded")
 
             generator = torch.Generator(device=DEVICE).manual_seed(seed)
+            model_vram_gb = torch.cuda.memory_allocated() / 1024**3 if DEVICE == "cuda" else 0.0
+            if DEVICE == "cuda":
+                torch.cuda.reset_peak_memory_stats()
             logger.info("Editing stitched image...")
             output_stitched = pipe(
                 image=input_images_pil,
@@ -813,6 +864,16 @@ async def edit_multi_images(
 
             output_filename = "result_stitched.png"
             save_image(output_stitched, req_dir, output_filename)
+            if DEVICE == "cuda":
+                peak_gb = torch.cuda.max_memory_allocated() / 1024**3
+                curr_gb = torch.cuda.memory_allocated() / 1024**3
+                logger.info(
+                    f"GPU memory [edit-multi done]: "
+                    f"model_weights={model_vram_gb:.2f} GB  "
+                    f"inference_peak={peak_gb:.2f} GB  "
+                    f"inference_overhead={peak_gb - model_vram_gb:.2f} GB  "
+                    f"current_after={curr_gb:.2f} GB"
+                )
             del output_stitched
             return {
                 "status": "success",
@@ -905,6 +966,10 @@ async def change_angle(
             results = {}
             seed = random.randint(0, MAX_SEED)
 
+            model_vram_gb = torch.cuda.memory_allocated() / 1024**3 if DEVICE == "cuda" else 0.0
+            if DEVICE == "cuda":
+                torch.cuda.reset_peak_memory_stats()
+
             for key, prompt_str in prompts_map.items():
                 logger.info(f"Generating view: {key} ({prompt_str})")
                 generator = torch.Generator(device=DEVICE).manual_seed(seed)
@@ -921,6 +986,19 @@ async def change_angle(
                 filename = f"output_{key}.png"
                 save_image(out_img, req_dir, filename)
                 results[key] = f"/download/{request_id}/{filename}"
+
+                if DEVICE == "cuda":
+                    peak_gb = torch.cuda.max_memory_allocated() / 1024**3
+                    curr_gb = torch.cuda.memory_allocated() / 1024**3
+                    logger.info(
+                        f"GPU memory [angle view={key} done]: "
+                        f"model_weights={model_vram_gb:.2f} GB  "
+                        f"inference_peak={peak_gb:.2f} GB  "
+                        f"inference_overhead={peak_gb - model_vram_gb:.2f} GB  "
+                        f"current_after={curr_gb:.2f} GB"
+                    )
+                    torch.cuda.reset_peak_memory_stats()
+
                 del out_img
 
             del img_obj
