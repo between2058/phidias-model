@@ -603,6 +603,12 @@ async def text_to_image(
 
             seeds = [random.randint(0, MAX_SEED) for _ in range(num_samples)]
             paths = []
+
+            # Baseline VRAM with model loaded (before any inference tensors)
+            model_vram_gb = torch.cuda.memory_allocated() / 1024**3 if DEVICE == "cuda" else 0.0
+            if DEVICE == "cuda":
+                torch.cuda.reset_peak_memory_stats()
+
             for i, seed_i in enumerate(seeds):
                 generator = torch.Generator(device=DEVICE).manual_seed(seed_i)
                 logger.info(f"Generating image {i+1}/{num_samples} (seed={seed_i})")
@@ -617,6 +623,19 @@ async def text_to_image(
                 ).images[0]
                 path = save_image(image, req_dir, f"output_{i}.png")
                 paths.append(path)
+
+                if DEVICE == "cuda":
+                    peak_gb = torch.cuda.max_memory_allocated() / 1024**3
+                    curr_gb = torch.cuda.memory_allocated() / 1024**3
+                    logger.info(
+                        f"GPU memory [image {i+1}/{num_samples} done]: "
+                        f"model_weights={model_vram_gb:.2f} GB  "
+                        f"inference_peak={peak_gb:.2f} GB  "
+                        f"inference_overhead={peak_gb - model_vram_gb:.2f} GB  "
+                        f"current_after={curr_gb:.2f} GB"
+                    )
+                    torch.cuda.reset_peak_memory_stats()
+
                 del image
 
             urls = [f"/download/{request_id}/output_{i}.png" for i in range(len(paths))]
