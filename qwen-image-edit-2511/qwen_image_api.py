@@ -501,7 +501,7 @@ def _get_torch_vram_gb() -> tuple[Optional[float], Optional[float], Optional[flo
 # Uses torch.cuda.memory_reserved() (this container only), so it is safe for
 # shared-GPU deployments — it is NOT affected by other containers' allocations.
 # Tune per-service: qwen model ≈ 20–30 GB; leak threshold should be well above that.
-TORCH_VRAM_LEAK_LIMIT_GB = float(os.environ.get("TORCH_VRAM_LEAK_LIMIT_GB", "50.0"))
+TORCH_VRAM_FRAG_LIMIT_GB = float(os.environ.get("TORCH_VRAM_FRAG_LIMIT_GB", "30.0"))
 
 # Force-restart flag: set by the GPU worker on CUDA OOM (fragmentation or true OOM).
 # /health returns 503 whenever this is True, which triggers autoheal restart.
@@ -711,9 +711,9 @@ async def health_check():
 
     # Per-process VRAM leak: torch-reserved exceeds expected ceiling while idle.
     # Using torch stats (not pynvml) makes this safe for shared-GPU deployments.
-    torch_leaked = (
+    torch_vram_fragmented = (
         torch_rsvd_gb is not None
-        and torch_rsvd_gb > TORCH_VRAM_LEAK_LIMIT_GB
+        and (torch_rsvd_gb - torch_alloc_gb) > TORCH_VRAM_FRAG_LIMIT_GB
         and not _gpu_processing
     )
     body = {
@@ -727,7 +727,7 @@ async def health_check():
         # Per-process torch stats (this container only)
         "torch_allocated_gb": round(torch_alloc_gb, 2) if torch_alloc_gb is not None else None,
         "torch_reserved_gb":  round(torch_rsvd_gb,  2) if torch_rsvd_gb  is not None else None,
-        "torch_vram_leak_limit_gb": TORCH_VRAM_LEAK_LIMIT_GB,
+        "torch_vram_frag_limit_gb": TORCH_VRAM_FRAG_LIMIT_GB,
         "fragmentation_ratio": round(frag_ratio, 3) if frag_ratio is not None else None,
         # Total GPU VRAM from driver (all processes on this GPU — informational)
         "nvml_total_gpu_vram_gb": round(nvml_total_gb, 2) if nvml_total_gb is not None else None,
@@ -747,10 +747,11 @@ async def health_check():
         )
 
     # Priority 2: per-process VRAM leak detected while idle
-    if torch_leaked:
+    if torch_vram_fragmented:
         logger.warning(
-            f"[Health] VRAM leak: torch_reserved={torch_rsvd_gb:.2f} GB "
-            f"> {TORCH_VRAM_LEAK_LIMIT_GB} GB threshold"
+            f"[Health] VRAM fragmentation: torch_reserved={torch_rsvd_gb:.2f} GB"
+            f"> torch_allocated={torch_alloc_gb:.2f}"
+            f"by {TORCH_VRAM_FRAG_LIMIT_GB} GB threshold"
         )
         return JSONResponse(
             status_code=503,
