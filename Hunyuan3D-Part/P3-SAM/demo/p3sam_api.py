@@ -211,9 +211,36 @@ class TaipeiFormatter(logging.Formatter):
 
     def formatTime(self, record, datefmt=None):
         dt = datetime.datetime.fromtimestamp(record.created, tz=self._tz)
-        if datefmt:
-            return dt.strftime(datefmt)
-        return dt.strftime("%Y-%m-%d %H:%M:%S") + f",{int(record.msecs):03d}"
+        return dt.strftime(datefmt or "%Y-%m-%d %H:%M:%S")
+
+
+class TaipeiAccessFormatter(logging.Formatter):
+    """Format uvicorn.access records to match app log style.
+
+    uvicorn passes (client_addr, method, full_path, http_version, status_code)
+    as positional args on the LogRecord.  We parse them here so the output
+    matches the app log timestamp/levelname layout.
+    """
+    _tz = datetime.timezone(datetime.timedelta(hours=8))
+
+    def formatTime(self, record, datefmt=None):
+        dt = datetime.datetime.fromtimestamp(record.created, tz=self._tz)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    def format(self, record):
+        ts = self.formatTime(record)
+        try:
+            client_addr, method, full_path, http_version, status_code = record.args
+            if isinstance(client_addr, tuple):
+                client_addr = "%s:%s" % client_addr
+            elif not client_addr:
+                client_addr = "(unknown)"
+            return (
+                f'{ts} [ACCESS  ] {client_addr} - '
+                f'"{method} {full_path} HTTP/{http_version}" {status_code}'
+            )
+        except Exception:
+            return f"{ts} [ACCESS  ] {record.getMessage()}"
 
 
 class HealthCheckFilter(logging.Filter):
@@ -222,40 +249,53 @@ class HealthCheckFilter(logging.Filter):
         return "GET /health" not in record.getMessage()
 
 
-def _setup_logging() -> logging.Logger:
-    log_dir = "/app/logs"
-    os.makedirs(log_dir, exist_ok=True)
-
-    fmt = TaipeiFormatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-
-    def _rotating(filename: str) -> logging.handlers.TimedRotatingFileHandler:
-        h = logging.handlers.TimedRotatingFileHandler(
-            os.path.join(log_dir, filename),
-            when="midnight",
-            backupCount=14,
-            encoding="utf-8",
-        )
-        h.setFormatter(fmt)
-        return h
-
-    # app.log — business logic
-    app_log = logging.getLogger("p3sam")
-    app_log.setLevel(logging.DEBUG)
-    app_log.addHandler(_rotating("app.log"))
-
-    # access.log — HTTP requests (health-check entries filtered out)
-    access_log = logging.getLogger("uvicorn.access")
-    access_log.addFilter(HealthCheckFilter())
-    access_log.addHandler(_rotating("access.log"))
-
-    # uvicorn.log — server startup & errors
-    uvicorn_log = logging.getLogger("uvicorn.error")
-    uvicorn_log.addHandler(_rotating("uvicorn.log"))
-
-    return app_log
+_LOG_DIR = "/app/logs"
+os.makedirs(_LOG_DIR, exist_ok=True)
+_log_fmt = TaipeiFormatter("%(asctime)s [%(levelname)-8s] %(message)s")
 
 
-logger = _setup_logging()
+def _rotating(filename: str, fmt: logging.Formatter = None) -> logging.handlers.TimedRotatingFileHandler:
+    h = logging.handlers.TimedRotatingFileHandler(
+        os.path.join(_LOG_DIR, filename),
+        when="midnight",
+        backupCount=14,
+        encoding="utf-8",
+    )
+    h.setFormatter(fmt if fmt is not None else _log_fmt)
+    return h
+
+
+def _reconfigure_uvicorn_access_logger() -> None:
+    """Apply our formatter to uvicorn.access AFTER uvicorn's dictConfig has run.
+
+    uvicorn calls logging.config.dictConfig() during startup, replacing any
+    handlers set at import time.  This function must be called from the startup
+    event handler so our formatter takes effect on the final handler list.
+    """
+    _access_fmt = TaipeiAccessFormatter()
+    uv = logging.getLogger("uvicorn.access")
+    uv.handlers.clear()
+    uv.filters.clear()
+    uv.propagate = False
+    uv.addFilter(HealthCheckFilter())
+    ch = logging.StreamHandler()
+    ch.setFormatter(_access_fmt)
+    uv.addHandler(ch)
+    uv.addHandler(_rotating("access.log", _access_fmt))
+
+
+# app logger — business logic, stdout + rotating file
+logger = logging.getLogger("p3sam")
+logger.setLevel(logging.DEBUG)
+logger.propagate = False
+_ch = logging.StreamHandler()
+_ch.setFormatter(_log_fmt)
+logger.addHandler(_ch)
+logger.addHandler(_rotating("app.log"))
+
+# uvicorn.error (server startup / shutdown messages) → file
+# Note: uvicorn.access is configured in the startup event (see _reconfigure_uvicorn_access_logger)
+logging.getLogger("uvicorn.error").addHandler(_rotating("uvicorn.log"))
 
 
 def log_gpu_memory(label: str) -> None:
@@ -301,15 +341,70 @@ def flush_gpu() -> None:
 
 
 def _check_vram_available(limit_gb: float) -> bool:
-    """Return True if used VRAM on GPU 0 is below limit_gb. Fail-open on errors."""
+    """Return True if used VRAM on the physical GPU is below limit_gb. Fail-open on errors."""
     try:
         pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        handle = pynvml.nvmlDeviceGetHandleByIndex(_NVML_GPU_INDEX)
         info = pynvml.nvmlDeviceGetMemoryInfo(handle)
         used_gb = info.used / 1024 ** 3
         return used_gb < limit_gb
     except Exception:
         return True  # nvml unavailable — let the request through
+
+
+# Physical GPU index for pynvml queries.
+# pynvml ignores CUDA_VISIBLE_DEVICES and always addresses physical GPUs directly.
+# Set NVML_GPU_INDEX to match the device_ids value in docker-compose.yml.
+_NVML_GPU_INDEX = int(os.environ.get("NVML_GPU_INDEX", "0"))
+
+
+def _get_vram_used_gb() -> Optional[float]:
+    """Return driver-reported TOTAL VRAM usage on the physical GPU (all processes).
+
+    Used for monitoring/observability only — do NOT use for unhealthy detection on
+    shared GPUs, because it includes other containers' allocations.
+    """
+    try:
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(_NVML_GPU_INDEX)
+        return pynvml.nvmlDeviceGetMemoryInfo(handle).used / 1024**3
+    except Exception:
+        return None
+
+
+def _get_torch_vram_gb() -> tuple[Optional[float], Optional[float], Optional[float]]:
+    """Return (allocated_gb, reserved_gb, fragmentation_ratio) for THIS process.
+
+    All values are per-process (PyTorch's view of this container's GPU allocations).
+    fragmentation_ratio = (reserved - allocated) / reserved.  A high value while
+    idle means the allocator has cached-but-fragmented blocks that may prevent large
+    contiguous allocations — the classic sign of GPU memory fragmentation.
+    """
+    if not torch.cuda.is_available():
+        return None, None, None
+    allocated = torch.cuda.memory_allocated() / 1024**3
+    reserved  = torch.cuda.memory_reserved()  / 1024**3
+    frag = (reserved - allocated) / reserved if reserved > 0 else 0.0
+    return allocated, reserved, frag
+
+
+# Per-process VRAM ceiling for leak detection.
+# Uses torch.cuda.memory_reserved() (this container only), so it is safe for
+# shared-GPU deployments — NOT affected by other containers' allocations.
+# Tune for p3sam: model ≈ 20–30 GB; threshold should be well above that.
+TORCH_VRAM_LEAK_LIMIT_GB = float(os.environ.get("TORCH_VRAM_LEAK_LIMIT_GB", "45.0"))
+
+# Force-restart flag: set by the GPU worker on CUDA OOM (fragmentation or true OOM).
+# /health returns 503 whenever this is True, which triggers autoheal restart.
+_force_restart: bool = False
+_force_restart_reason: str = ""
+
+
+def _set_force_restart(reason: str) -> None:
+    global _force_restart, _force_restart_reason
+    _force_restart = True
+    _force_restart_reason = reason
+    logger.error(f"[ForceRestart] Flagged for autoheal restart: {reason}")
 
 # --- Response Schemas ---
 
@@ -382,6 +477,9 @@ class JobRecord:
 
 _jobs: dict[str, JobRecord] = {}
 
+# Jobs marked for cancellation (set before worker dequeues them)
+_cancelled_jobs: set[str] = set()
+
 
 # ---------------------------------------------------------------------------
 # GPU request queue (single queue — P3SAM has one model)
@@ -398,6 +496,13 @@ async def _gpu_worker_loop() -> None:
     global _gpu_processing
     while True:
         job_id, sync_fn = await _infer_queue.get()
+
+        # Skip jobs that were cancelled while waiting in queue
+        if job_id in _cancelled_jobs:
+            _cancelled_jobs.discard(job_id)
+            _infer_queue.task_done()
+            continue
+
         async with _gpu_semaphore:
             _gpu_processing = True
             _jobs[job_id].status = "processing"
@@ -407,6 +512,12 @@ async def _gpu_worker_loop() -> None:
                 _jobs[job_id].result = result
             except Exception as exc:
                 sc, error_code, message = classify_exception(exc)
+                # OOM may indicate CUDA fragmentation — flag for autoheal restart.
+                if error_code == "GPU_OOM":
+                    _set_force_restart(
+                        f"CUDA OOM during inference (job={job_id}): {exc} — "
+                        "possible memory fragmentation; autoheal will restart this container"
+                    )
                 _jobs[job_id].status = "failed"
                 _jobs[job_id].error = {"error_code": error_code, "message": message}
             finally:
@@ -627,18 +738,62 @@ async def _start_gpu_worker():
     asyncio.create_task(_gpu_worker_loop())
     asyncio.create_task(_cleanup_loop())
     logger.info(f"GPU worker started (queue maxsize={QUEUE_MAX_SIZE})")
+    # Must run AFTER uvicorn's dictConfig to take effect (see _reconfigure_uvicorn_access_logger)
+    _reconfigure_uvicorn_access_logger()
 
 
-@app.get("/health", response_model=HealthResponse)
+@app.get("/health")
 async def health_check():
-    return {
-        "status": "ok",
+    torch_alloc_gb, torch_rsvd_gb, frag_ratio = _get_torch_vram_gb()
+    nvml_total_gb = _get_vram_used_gb()  # total GPU usage (all processes) — informational only
+
+    # Per-process VRAM leak: torch-reserved exceeds expected ceiling while idle.
+    # Using torch stats (not pynvml) makes this safe for shared-GPU deployments.
+    torch_leaked = (
+        torch_rsvd_gb is not None
+        and torch_rsvd_gb > TORCH_VRAM_LEAK_LIMIT_GB
+        and not _gpu_processing
+    )
+    body = {
         "model_available": AutoMask is not None,
         "gpu_busy": _gpu_processing,
         "queue_size": _infer_queue.qsize(),
         "queue_capacity": QUEUE_MAX_SIZE,
         "active_jobs": len(_jobs),
+        # Per-process torch stats (this container only)
+        "torch_allocated_gb": round(torch_alloc_gb, 2) if torch_alloc_gb is not None else None,
+        "torch_reserved_gb":  round(torch_rsvd_gb,  2) if torch_rsvd_gb  is not None else None,
+        "torch_vram_leak_limit_gb": TORCH_VRAM_LEAK_LIMIT_GB,
+        "fragmentation_ratio": round(frag_ratio, 3) if frag_ratio is not None else None,
+        # Total GPU VRAM from driver (all processes on this GPU — informational)
+        "nvml_total_gpu_vram_gb": round(nvml_total_gb, 2) if nvml_total_gb is not None else None,
     }
+
+    # Priority 1: force restart (CUDA OOM / fragmentation triggered during inference)
+    if _force_restart:
+        logger.error(f"[Health] Returning unhealthy (force_restart): {_force_restart_reason}")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "reason": "force_restart_flagged",
+                "force_restart_reason": _force_restart_reason,
+                **body,
+            },
+        )
+
+    # Priority 2: per-process VRAM leak detected while idle
+    if torch_leaked:
+        logger.warning(
+            f"[Health] VRAM leak: torch_reserved={torch_rsvd_gb:.2f} GB "
+            f"> {TORCH_VRAM_LEAK_LIMIT_GB} GB threshold"
+        )
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "reason": "torch_vram_leak_detected", **body},
+        )
+
+    return {"status": "ok", **body}
 
 
 @app.post("/segment", responses=GPU_ERROR_RESPONSES)
@@ -861,6 +1016,43 @@ async def get_job_status(job_id: str):
         "result": job.result,
         "error": job.error,
     }
+
+
+_CANCEL_ERROR_RESPONSES = {
+    404: {"description": "JOB_NOT_FOUND — job_id is unknown or has already expired"},
+    409: {"description": "JOB_NOT_CANCELLABLE — job is already processing, completed, or failed"},
+}
+
+
+@app.delete("/jobs/{job_id}", responses=_CANCEL_ERROR_RESPONSES)
+async def cancel_job(job_id: str):
+    """Cancel a queued job before it enters the GPU worker.
+
+    Returns 404 if the job is unknown or expired.
+    Returns 409 if the job is already processing / completed / failed.
+    """
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "JOB_NOT_FOUND", "message": f"Job {job_id} not found or expired"},
+        )
+    if job.status != "queued":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error_code": "JOB_NOT_CANCELLABLE",
+                "message": f"Job is in '{job.status}' state and cannot be cancelled",
+            },
+        )
+    _cancelled_jobs.add(job_id)
+    job.status = "failed"
+    job.error = {"error_code": "CANCELLED", "message": "Job was cancelled by user"}
+    if job.output_dir:
+        shutil.rmtree(job.output_dir, ignore_errors=True)
+        job.output_dir = None
+    logger.info(f"[Cancel] job_id={job_id} cancelled by user request")
+    return {"job_id": job_id, "status": "cancelled"}
 
 
 @app.get("/download/{request_id}/{file_name}")

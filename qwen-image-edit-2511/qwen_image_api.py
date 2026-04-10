@@ -48,25 +48,79 @@ os.makedirs(LOG_DIR, exist_ok=True)
 
 _TZ_TAIPEI = datetime.timezone(datetime.timedelta(hours=8))
 
+
 class _TaipeiFormatter(logging.Formatter):
-    """Formatter that always outputs UTC+8 (Taiwan) time, regardless of system TZ."""
+    """Timestamps always in UTC+8 (Taiwan), independent of system timezone."""
     def formatTime(self, record, datefmt=None):
         dt = datetime.datetime.fromtimestamp(record.created, tz=_TZ_TAIPEI)
         return dt.strftime(datefmt or "%Y-%m-%d %H:%M:%S")
 
-_log_fmt = _TaipeiFormatter(
-    "%(asctime)s [%(levelname)-8s] %(message)s"
-)
 
-def _make_rotating_handler(filename: str) -> logging.Handler:
+class _TaipeiAccessFormatter(logging.Formatter):
+    """Format uvicorn.access records to match app log style.
+
+    uvicorn passes (client_addr, method, full_path, http_version, status_code)
+    as positional args on the LogRecord.  We parse them here so the output
+    matches the app log timestamp/levelname layout.
+    """
+    def formatTime(self, record, datefmt=None):
+        dt = datetime.datetime.fromtimestamp(record.created, tz=_TZ_TAIPEI)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    def format(self, record):
+        ts = self.formatTime(record)
+        try:
+            client_addr, method, full_path, http_version, status_code = record.args
+            if isinstance(client_addr, tuple):
+                client_addr = "%s:%s" % client_addr
+            elif not client_addr:
+                client_addr = "(unknown)"
+            return (
+                f'{ts} [ACCESS  ] {client_addr} - '
+                f'"{method} {full_path} HTTP/{http_version}" {status_code}'
+            )
+        except Exception:
+            return f"{ts} [ACCESS  ] {record.getMessage()}"
+
+
+class _HealthCheckFilter(logging.Filter):
+    """Suppress uvicorn.access entries for GET /health (stops healthcheck log spam)."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "GET /health" not in record.getMessage()
+
+
+_log_fmt = _TaipeiFormatter("%(asctime)s [%(levelname)-8s] %(message)s")
+
+
+def _make_rotating_handler(filename: str, fmt: logging.Formatter = None) -> logging.Handler:
     h = logging.handlers.TimedRotatingFileHandler(
         os.path.join(LOG_DIR, filename),
         when="midnight",
         backupCount=14,
         encoding="utf-8",
     )
-    h.setFormatter(_log_fmt)
+    h.setFormatter(fmt if fmt is not None else _log_fmt)
     return h
+
+
+def _reconfigure_uvicorn_access_logger() -> None:
+    """Apply our formatter to uvicorn.access AFTER uvicorn's dictConfig has run.
+
+    uvicorn calls logging.config.dictConfig() during startup, replacing any
+    handlers set at import time.  This function must be called from the startup
+    event handler so our formatter takes effect on the final handler list.
+    """
+    uv = logging.getLogger("uvicorn.access")
+    uv.handlers.clear()
+    uv.filters.clear()
+    uv.propagate = False
+    uv.addFilter(_HealthCheckFilter())
+    _access_fmt = _TaipeiAccessFormatter()
+    ch = logging.StreamHandler()
+    ch.setFormatter(_access_fmt)
+    uv.addHandler(ch)
+    uv.addHandler(_make_rotating_handler("access.log", _access_fmt))
+
 
 # App logger — console + rotating file
 logger = logging.getLogger("qwen_api")
@@ -77,16 +131,8 @@ logger.addHandler(_console_handler)
 logger.addHandler(_make_rotating_handler("app.log"))
 logger.propagate = False
 
-# Uvicorn access log — filter /health, also write to file
-class _HealthCheckFilter(logging.Filter):
-    def filter(self, record: logging.LogRecord) -> bool:
-        return "GET /health" not in record.getMessage()
-
-_uv_access = logging.getLogger("uvicorn.access")
-_uv_access.addFilter(_HealthCheckFilter())
-_uv_access.addHandler(_make_rotating_handler("access.log"))
-
-# Uvicorn startup / error log → file
+# uvicorn.error (server startup / shutdown messages) → file
+# Note: uvicorn.access is configured in the startup event (see _reconfigure_uvicorn_access_logger)
 logging.getLogger("uvicorn").addHandler(_make_rotating_handler("uvicorn.log"))
 
 
@@ -194,6 +240,9 @@ class JobRecord:
 
 _jobs: dict[str, JobRecord] = {}
 
+# Jobs marked for cancellation (set before worker dequeues them)
+_cancelled_jobs: set[str] = set()
+
 
 # ---------------------------------------------------------------------------
 # Sticky multi-queue dispatcher
@@ -273,6 +322,11 @@ async def _sticky_dispatcher_loop() -> None:
             await asyncio.sleep(0.05)
             continue
 
+        # Skip jobs that were cancelled while waiting in queue
+        if request_id in _cancelled_jobs:
+            _cancelled_jobs.discard(request_id)
+            continue
+
         last_job_time = time.monotonic()
 
         # ── Execute ──────────────────────────────────────────────────────
@@ -285,6 +339,12 @@ async def _sticky_dispatcher_loop() -> None:
                 _jobs[request_id].result = result
             except Exception as exc:
                 _, error_code, message = classify_exception(exc)
+                # OOM may indicate CUDA fragmentation — flag for autoheal restart.
+                if error_code == "GPU_OOM":
+                    _set_force_restart(
+                        f"CUDA OOM during {current_queue_name} inference — "
+                        "possible memory fragmentation; autoheal will restart this container"
+                    )
                 _jobs[request_id].status = "failed"
                 _jobs[request_id].error = {"error_code": error_code, "message": message}
             finally:
@@ -390,15 +450,71 @@ def flush_gpu():
 
 
 def _check_vram_available(limit_gb: float) -> bool:
-    """Return True if used VRAM on GPU 0 is below limit_gb. Fail-open on errors."""
+    """Return True if used VRAM on the physical GPU is below limit_gb. Fail-open on errors."""
     try:
         pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        handle = pynvml.nvmlDeviceGetHandleByIndex(_NVML_GPU_INDEX)
         info = pynvml.nvmlDeviceGetMemoryInfo(handle)
         used_gb = info.used / 1024 ** 3
         return used_gb < limit_gb
     except Exception:
         return True  # nvml unavailable — let the request through
+
+
+# Physical GPU index for pynvml queries.
+# pynvml ignores CUDA_VISIBLE_DEVICES and always addresses physical GPUs directly.
+# Set NVML_GPU_INDEX to match the device_ids value in docker-compose.yml.
+_NVML_GPU_INDEX = int(os.environ.get("NVML_GPU_INDEX", "0"))
+
+
+def _get_vram_used_gb() -> Optional[float]:
+    """Return driver-reported TOTAL VRAM usage on the physical GPU (all processes).
+
+    Used for monitoring/observability only — do NOT use for unhealthy detection on
+    shared GPUs, because it includes other containers' allocations.
+    """
+    try:
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(_NVML_GPU_INDEX)
+        return pynvml.nvmlDeviceGetMemoryInfo(handle).used / 1024**3
+    except Exception:
+        return None
+
+
+def _get_torch_vram_gb() -> tuple[Optional[float], Optional[float], Optional[float]]:
+    """Return (allocated_gb, reserved_gb, fragmentation_ratio) for THIS process.
+
+    All values are per-process (PyTorch's view of this container's GPU allocations).
+    fragmentation_ratio = (reserved - allocated) / reserved.  A high value while
+    idle means the allocator has cached-but-fragmented blocks that may prevent large
+    contiguous allocations — the classic sign of GPU memory fragmentation.
+    """
+    if not torch.cuda.is_available():
+        return None, None, None
+    allocated = torch.cuda.memory_allocated() / 1024**3
+    reserved  = torch.cuda.memory_reserved()  / 1024**3
+    frag = (reserved - allocated) / reserved if reserved > 0 else 0.0
+    return allocated, reserved, frag
+
+
+# Per-process VRAM ceiling for leak detection.
+# Uses torch.cuda.memory_reserved() (this container only), so it is safe for
+# shared-GPU deployments — it is NOT affected by other containers' allocations.
+# Tune per-service: qwen model ≈ 20–30 GB; leak threshold should be well above that.
+TORCH_VRAM_LEAK_LIMIT_GB = float(os.environ.get("TORCH_VRAM_LEAK_LIMIT_GB", "50.0"))
+
+# Force-restart flag: set by the GPU worker on CUDA OOM (fragmentation or true OOM).
+# /health returns 503 whenever this is True, which triggers autoheal restart.
+# Cleared automatically by container restart (process-level flag).
+_force_restart: bool = False
+_force_restart_reason: str = ""
+
+
+def _set_force_restart(reason: str) -> None:
+    global _force_restart, _force_restart_reason
+    _force_restart = True
+    _force_restart_reason = reason
+    logger.error(f"[ForceRestart] Flagged for autoheal restart: {reason}")
 
 
 class _ModelCache:
@@ -575,6 +691,8 @@ async def _start_gpu_worker():
     asyncio.create_task(_sticky_dispatcher_loop())
     asyncio.create_task(_cleanup_loop())
     logger.info(f"Sticky dispatcher started (queues={list(QUEUE_CONFIGS)}, maxsize={QUEUE_MAX_SIZE})")
+    # Must run AFTER uvicorn's dictConfig to take effect (see _reconfigure_uvicorn_access_logger)
+    _reconfigure_uvicorn_access_logger()
 
 @app.on_event("shutdown")
 async def cleanup():
@@ -586,10 +704,19 @@ async def cleanup():
 # Health
 # =============================================================================
 
-@app.get("/health", response_model=HealthResponse)
+@app.get("/health")
 async def health_check():
-    return {
-        "status": "ok",
+    torch_alloc_gb, torch_rsvd_gb, frag_ratio = _get_torch_vram_gb()
+    nvml_total_gb = _get_vram_used_gb()  # total GPU usage (all processes) — informational only
+
+    # Per-process VRAM leak: torch-reserved exceeds expected ceiling while idle.
+    # Using torch stats (not pynvml) makes this safe for shared-GPU deployments.
+    torch_leaked = (
+        torch_rsvd_gb is not None
+        and torch_rsvd_gb > TORCH_VRAM_LEAK_LIMIT_GB
+        and not _gpu_processing
+    )
+    body = {
         "device": DEVICE,
         "gpu_busy": _gpu_processing,
         "queues": {
@@ -597,7 +724,40 @@ async def health_check():
             for name, q in _queues.items()
         },
         "active_jobs": len(_jobs),
+        # Per-process torch stats (this container only)
+        "torch_allocated_gb": round(torch_alloc_gb, 2) if torch_alloc_gb is not None else None,
+        "torch_reserved_gb":  round(torch_rsvd_gb,  2) if torch_rsvd_gb  is not None else None,
+        "torch_vram_leak_limit_gb": TORCH_VRAM_LEAK_LIMIT_GB,
+        "fragmentation_ratio": round(frag_ratio, 3) if frag_ratio is not None else None,
+        # Total GPU VRAM from driver (all processes on this GPU — informational)
+        "nvml_total_gpu_vram_gb": round(nvml_total_gb, 2) if nvml_total_gb is not None else None,
     }
+
+    # Priority 1: force restart (CUDA OOM / fragmentation triggered during inference)
+    if _force_restart:
+        logger.error(f"[Health] Returning unhealthy (force_restart): {_force_restart_reason}")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "reason": "force_restart_flagged",
+                "force_restart_reason": _force_restart_reason,
+                **body,
+            },
+        )
+
+    # Priority 2: per-process VRAM leak detected while idle
+    if torch_leaked:
+        logger.warning(
+            f"[Health] VRAM leak: torch_reserved={torch_rsvd_gb:.2f} GB "
+            f"> {TORCH_VRAM_LEAK_LIMIT_GB} GB threshold"
+        )
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "reason": "torch_vram_leak_detected", **body},
+        )
+
+    return {"status": "ok", **body}
 
 
 # =============================================================================
@@ -615,6 +775,14 @@ async def text_to_image(
     cfg_scale: float = Form(4.0, ge=0.0, le=20.0, description="Classifier-free guidance scale"),
     seed: Optional[int] = Form(None, description="Accepted but ignored — each sample uses its own independent random seed"),
     num_samples: int = Form(1, ge=1, le=8, description="一次生成的圖片數量（1–8）"),
+    batch_inference: bool = Form(False, description=(
+        "True = 以 inference_batch_size 為單位分批生成（速度快，VRAM 需求與 batch size 成比例增加）；"
+        "False = 逐張 sequential 生成（預設，VRAM 需求低）"
+    )),
+    inference_batch_size: int = Form(2, ge=1, le=8, description=(
+        "batch_inference=True 時，每次 forward pass 同時生成的圖片數量上限（預設 2）。"
+        "num_samples > inference_batch_size 時，自動分批執行。"
+    )),
 ):
     """
     [Model 1] Qwen-Image-2512
@@ -650,34 +818,69 @@ async def text_to_image(
             if DEVICE == "cuda":
                 torch.cuda.reset_peak_memory_stats()
 
-            for i, seed_i in enumerate(seeds):
-                generator = torch.Generator(device=DEVICE).manual_seed(seed_i)
-                logger.info(f"Generating image {i+1}/{num_samples} (seed={seed_i})")
-                image = pipe(
-                    prompt=prompt,
-                    negative_prompt=negative_prompt,
-                    width=width,
-                    height=height,
-                    num_inference_steps=num_steps,
-                    true_cfg_scale=cfg_scale,
-                    generator=generator
-                ).images[0]
-                path = save_image(image, req_dir, f"output_{i}.png")
-                paths.append(path)
-
+            if batch_inference and num_samples > 1:
+                # ── Batched mode: forward passes in chunks of inference_batch_size ──
+                n_chunks = (num_samples + inference_batch_size - 1) // inference_batch_size
+                logger.info(
+                    f"[Text2Img] Batch inference: {num_samples} images in {n_chunks} chunk(s) "
+                    f"of up to {inference_batch_size}"
+                )
+                for chunk_idx in range(n_chunks):
+                    batch_start = chunk_idx * inference_batch_size
+                    batch_seeds = seeds[batch_start : batch_start + inference_batch_size]
+                    chunk_size = len(batch_seeds)
+                    generators = [torch.Generator(device=DEVICE).manual_seed(s) for s in batch_seeds]
+                    logger.info(f"  chunk {chunk_idx + 1}/{n_chunks}: {chunk_size} image(s)")
+                    chunk_images = pipe(
+                        prompt=prompt,
+                        negative_prompt=negative_prompt,
+                        width=width,
+                        height=height,
+                        num_inference_steps=num_steps,
+                        true_cfg_scale=cfg_scale,
+                        num_images_per_prompt=chunk_size,
+                        generator=generators,
+                    ).images
+                    for j, img in enumerate(chunk_images):
+                        path = save_image(img, req_dir, f"output_{batch_start + j}.png")
+                        paths.append(path)
                 if DEVICE == "cuda":
                     peak_gb = torch.cuda.max_memory_allocated() / 1024**3
-                    curr_gb = torch.cuda.memory_allocated() / 1024**3
                     logger.info(
-                        f"GPU memory [image {i+1}/{num_samples} done]: "
+                        f"GPU memory [batch {num_samples} images done]: "
                         f"model_weights={model_vram_gb:.2f} GB  "
-                        f"inference_peak={peak_gb:.2f} GB  "
-                        f"inference_overhead={peak_gb - model_vram_gb:.2f} GB  "
-                        f"current_after={curr_gb:.2f} GB"
+                        f"inference_peak={peak_gb:.2f} GB"
                     )
-                    torch.cuda.reset_peak_memory_stats()
+            else:
+                # ── Sequential mode (default): one forward pass per image ──
+                for i, seed_i in enumerate(seeds):
+                    generator = torch.Generator(device=DEVICE).manual_seed(seed_i)
+                    logger.info(f"Generating image {i+1}/{num_samples} (seed={seed_i})")
+                    image = pipe(
+                        prompt=prompt,
+                        negative_prompt=negative_prompt,
+                        width=width,
+                        height=height,
+                        num_inference_steps=num_steps,
+                        true_cfg_scale=cfg_scale,
+                        generator=generator
+                    ).images[0]
+                    path = save_image(image, req_dir, f"output_{i}.png")
+                    paths.append(path)
 
-                del image
+                    if DEVICE == "cuda":
+                        peak_gb = torch.cuda.max_memory_allocated() / 1024**3
+                        curr_gb = torch.cuda.memory_allocated() / 1024**3
+                        logger.info(
+                            f"GPU memory [image {i+1}/{num_samples} done]: "
+                            f"model_weights={model_vram_gb:.2f} GB  "
+                            f"inference_peak={peak_gb:.2f} GB  "
+                            f"inference_overhead={peak_gb - model_vram_gb:.2f} GB  "
+                            f"current_after={curr_gb:.2f} GB"
+                        )
+                        torch.cuda.reset_peak_memory_stats()
+
+                    del image
 
             urls = [f"/download/{request_id}/output_{i}.png" for i in range(len(paths))]
             flush_gpu()
@@ -712,6 +915,7 @@ async def edit_image(
     request: Request,
     file: UploadFile = File(...),
     prompt: str = Form(..., description="編輯指令"),
+    negative_prompt: Optional[str] = Form(None, description="負向提示詞（提供後可啟用 classifier-free guidance）"),
     steps: int = Form(40, ge=1, le=100, description="擴散步數"),
     cfg_scale: float = Form(4.0, ge=0.0, le=20.0, description="Guidance scale"),
     seed: int = Form(42, description="Accepted but ignored — each sample uses its own independent random seed"),
@@ -754,14 +958,17 @@ async def edit_image(
             for i, seed_i in enumerate(seeds):
                 generator = torch.Generator(device=DEVICE).manual_seed(seed_i)
                 logger.info(f"Editing image {i+1}/{num_samples} (seed={seed_i})")
-                output = pipe(
+                pipe_kwargs: dict = dict(
                     image=[img_obj],
                     prompt=prompt,
                     num_inference_steps=steps,
                     true_cfg_scale=cfg_scale,
                     generator=generator,
-                    num_images_per_prompt=1
-                ).images[0]
+                    num_images_per_prompt=1,
+                )
+                if negative_prompt:
+                    pipe_kwargs["negative_prompt"] = negative_prompt
+                output = pipe(**pipe_kwargs).images[0]
                 path = save_image(output, req_dir, f"result_{i}.png")
                 paths.append(path)
 
@@ -1066,6 +1273,47 @@ async def get_job_status(job_id: str):
         "result": job.result,
         "error": job.error,
     }
+
+
+# =============================================================================
+# Jobs: cancel endpoint
+# =============================================================================
+
+_CANCEL_ERROR_RESPONSES = {
+    404: {"description": "JOB_NOT_FOUND — job_id is unknown or has already expired"},
+    409: {"description": "JOB_NOT_CANCELLABLE — job is already processing, completed, or failed"},
+}
+
+
+@app.delete("/jobs/{job_id}", responses=_CANCEL_ERROR_RESPONSES)
+async def cancel_job(job_id: str):
+    """Cancel a queued job before it enters the GPU worker.
+
+    Returns 404 if the job is unknown or expired.
+    Returns 409 if the job is already processing / completed / failed.
+    """
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error_code": "JOB_NOT_FOUND", "message": f"Job {job_id} not found or expired"},
+        )
+    if job.status != "queued":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error_code": "JOB_NOT_CANCELLABLE",
+                "message": f"Job is in '{job.status}' state and cannot be cancelled",
+            },
+        )
+    _cancelled_jobs.add(job_id)
+    job.status = "failed"
+    job.error = {"error_code": "CANCELLED", "message": "Job was cancelled by user"}
+    if job.output_dir:
+        shutil.rmtree(job.output_dir, ignore_errors=True)
+        job.output_dir = None
+    logger.info(f"[Cancel] job_id={job_id} cancelled by user request")
+    return {"job_id": job_id, "status": "cancelled"}
 
 
 # =============================================================================
