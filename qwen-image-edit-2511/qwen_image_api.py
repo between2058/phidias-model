@@ -956,6 +956,12 @@ async def edit_image(
             img_obj = Image.open(input_path).convert("RGB")
             seeds = [random.randint(0, MAX_SEED) for _ in range(num_samples)]
             paths = []
+            
+            # Baseline VRAM with model loaded (before any inference tensors)
+            model_vram_gb = torch.cuda.memory_allocated() / 1024**3 if DEVICE == "cuda" else 0.0
+            if DEVICE == "cuda":
+                torch.cuda.reset_peak_memory_stats()
+                
             for i, seed_i in enumerate(seeds):
                 generator = torch.Generator(device=DEVICE).manual_seed(seed_i)
                 logger.info(f"Editing image {i+1}/{num_samples} (seed={seed_i})")
