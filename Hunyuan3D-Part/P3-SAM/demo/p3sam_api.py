@@ -305,7 +305,7 @@ def log_gpu_memory(label: str) -> None:
     rsvd  = torch.cuda.memory_reserved()  / 1024**3
     try:
         pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        handle = pynvml.nvmlDeviceGetHandleByIndex(_NVML_GPU_INDEX)
         info   = pynvml.nvmlDeviceGetMemoryInfo(handle)
         driver = info.used / 1024**3
     except Exception:
