@@ -356,7 +356,7 @@ def _check_vram_available(limit_gb: float) -> bool:
 # Physical GPU index for pynvml queries.
 # pynvml ignores CUDA_VISIBLE_DEVICES and always addresses physical GPUs directly.
 # Set NVML_GPU_INDEX to match the device_ids value in docker-compose.yml.
-_NVML_GPU_INDEX = int(os.environ.get("NVML_GPU_INDEX", "0"))
+_NVML_GPU_INDEX = int(os.environ.get("NVML_GPU_INDEX", "1"))
 
 
 def _get_vram_used_gb() -> Optional[float]:

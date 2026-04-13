@@ -116,18 +116,22 @@ services:
       - TRANSFORMERS_CACHE=/hf_cache
       - HUGGINGFACE_HUB_CACHE=/hf_cache
       - QUEUE_MAX_SIZE=${QWEN_QUEUE_MAX_SIZE:-3}
-      # NVML_GPU_INDEX must match the physical GPU index (pynvml ignores CUDA_VISIBLE_DEVICES)
+      # NVML_GPU_INDEX must match the physical GPU index (pynvml ignores CUDA_VISIBLE_DEVICES).
+      # Keep in sync with device_ids below.
       - NVML_GPU_INDEX=${QWEN_GPU_ID:-0}
       # Per-process torch VRAM leak threshold — tune to ~2× expected model weight size
       - TORCH_VRAM_LEAK_LIMIT_GB=${QWEN_TORCH_VRAM_LEAK_LIMIT_GB:-50.0}
-      # NVIDIA runtime: limit container to see only one specific GPU.
-      - NVIDIA_VISIBLE_DEVICES=${QWEN_GPU_ID:-0}
 
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
+              # device_ids is the modern Docker-native GPU isolation mechanism.
+              # Docker Engine translates this to --gpus "device=N" and configures
+              # the NVIDIA runtime accordingly. Do NOT also set NVIDIA_VISIBLE_DEVICES
+              # in environment: — that is the legacy nvidia-docker2 API and will
+              # conflict with device_ids when values differ.
               device_ids: ["${QWEN_GPU_ID:-0}"]
               capabilities: [gpu]
 
@@ -177,12 +181,11 @@ services:
       - TRANSFORMERS_CACHE=/app/hf_cache
       - HUGGINGFACE_HUB_CACHE=/app/hf_cache
       - QUEUE_MAX_SIZE=${RECONVIAGEN_QUEUE_MAX_SIZE:-5}
-      # NVML_GPU_INDEX must match the physical GPU index (pynvml ignores CUDA_VISIBLE_DEVICES)
+      # NVML_GPU_INDEX must match the physical GPU index (pynvml ignores CUDA_VISIBLE_DEVICES).
+      # Keep in sync with device_ids below.
       - NVML_GPU_INDEX=${RECONVIAGEN_GPU_ID:-1}
       # Per-process torch VRAM leak threshold — tune to ~2× expected model weight size
       - TORCH_VRAM_LEAK_LIMIT_GB=${RECONVIAGEN_TORCH_VRAM_LEAK_LIMIT_GB:-80.0}
-      # NVIDIA runtime: limit container to see only one specific GPU.
-      - NVIDIA_VISIBLE_DEVICES=${RECONVIAGEN_GPU_ID:-1}
 
     deploy:
       resources:
@@ -239,21 +242,17 @@ services:
       - HF_HOME=/root/.cache/huggingface
       - HUGGINGFACE_HUB_CACHE=/root/.cache/huggingface
       - QUEUE_MAX_SIZE=${P3SAM_QUEUE_MAX_SIZE:-5}
-      # NVML_GPU_INDEX must match the physical GPU index (pynvml ignores CUDA_VISIBLE_DEVICES)
+      # NVML_GPU_INDEX must match the physical GPU index (pynvml ignores CUDA_VISIBLE_DEVICES).
+      # Keep in sync with device_ids below.
       - NVML_GPU_INDEX=${P3SAM_GPU_ID:-1}
       # Per-process torch VRAM leak threshold — tune to ~2× expected model weight size
       - TORCH_VRAM_LEAK_LIMIT_GB=${P3SAM_TORCH_VRAM_LEAK_LIMIT_GB:-45.0}
-      # NVIDIA runtime: limit container to see only one specific GPU.
-      # IMPORTANT: This is the PRIMARY GPU isolation mechanism.
-      - NVIDIA_VISIBLE_DEVICES=${P3SAM_GPU_ID:-1}
 
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              # device_ids is kept for resource reservation semantics;
-              # NVIDIA_VISIBLE_DEVICES above is the actual isolation mechanism.
               device_ids: ["${P3SAM_GPU_ID:-1}"]
               capabilities: [gpu]
 
