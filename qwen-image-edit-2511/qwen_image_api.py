@@ -1,9 +1,14 @@
 import asyncio
 import datetime
 import gc
+import io
 import logging
 import logging.handlers
 import os
+import re
+import sys
+import threading
+import time
 
 # Must be set before importing torch — switches CUDA allocator to expandable
 # segments (VMM-backed), which allows much finer-grained memory return to the
@@ -566,6 +571,54 @@ class _ModelCache:
         flush_gpu()
 
 
+class _DiffusersTqdmMonitor:
+    """Thread-safe stdout monitor that parses diffusers tqdm progress lines.
+
+    Captures sys.stdout into a StringIO buffer, then a background thread
+    reads and regex-matches "N/M" progress lines to update job progress.
+
+    Diffusers tqdm formats look like:
+      50%|█████████████| 25/50 [00:12<00:51,  1.08s/it]
+    where the first number is the current step (1-based in display, 0-based in code).
+    """
+    _STEP_RE = re.compile(r"\s(\d+)/(\d+)\s+\[")
+
+    def __init__(self, job_id: str):
+        self._job_id = job_id
+        self._lock = threading.Lock()
+        self._buf = io.StringIO()
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+
+    def _read_loop(self):
+        pos = 0
+        while not self._stop.is_set():
+            time.sleep(0.1)
+            with self._lock:
+                self._buf.seek(pos)
+                chunk = self._buf.read()
+                pos += len(chunk)
+                for line in chunk.splitlines():
+                    m = self._STEP_RE.search(line)
+                    if m:
+                        current = int(m.group(1))
+                        total = int(m.group(2))
+                        _jobs[self._job_id].progress = {"current_step": current, "total_steps": total}
+
+    def __enter__(self):
+        self._old_stdout = sys.stdout
+        sys.stdout = self._buf
+        self._thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        sys.stdout = self._old_stdout
+
+
 _model_cache = _ModelCache()
 
 
@@ -836,16 +889,17 @@ async def text_to_image(
                     chunk_size = len(batch_seeds)
                     generators = [torch.Generator(device=DEVICE).manual_seed(s) for s in batch_seeds]
                     logger.info(f"  chunk {chunk_idx + 1}/{n_chunks}: {chunk_size} image(s)")
-                    chunk_images = pipe(
-                        prompt=prompt,
-                        negative_prompt=negative_prompt,
-                        width=width,
-                        height=height,
-                        num_inference_steps=num_steps,
-                        true_cfg_scale=cfg_scale,
-                        num_images_per_prompt=chunk_size,
-                        generator=generators,
-                    ).images
+                    with _DiffusersTqdmMonitor(request_id):
+                        chunk_images = pipe(
+                            prompt=prompt,
+                            negative_prompt=negative_prompt,
+                            width=width,
+                            height=height,
+                            num_inference_steps=num_steps,
+                            true_cfg_scale=cfg_scale,
+                            num_images_per_prompt=chunk_size,
+                            generator=generators,
+                        ).images
                     for j, img in enumerate(chunk_images):
                         path = save_image(img, req_dir, f"output_{batch_start + j}.png")
                         paths.append(path)
@@ -861,15 +915,16 @@ async def text_to_image(
                 for i, seed_i in enumerate(seeds):
                     generator = torch.Generator(device=DEVICE).manual_seed(seed_i)
                     logger.info(f"Generating image {i+1}/{num_samples} (seed={seed_i})")
-                    image = pipe(
-                        prompt=prompt,
-                        negative_prompt=negative_prompt,
-                        width=width,
-                        height=height,
-                        num_inference_steps=num_steps,
-                        true_cfg_scale=cfg_scale,
-                        generator=generator
-                    ).images[0]
+                    with _DiffusersTqdmMonitor(request_id):
+                        image = pipe(
+                            prompt=prompt,
+                            negative_prompt=negative_prompt,
+                            width=width,
+                            height=height,
+                            num_inference_steps=num_steps,
+                            true_cfg_scale=cfg_scale,
+                            generator=generator
+                        ).images[0]
                     path = save_image(image, req_dir, f"output_{i}.png")
                     paths.append(path)
 
@@ -887,11 +942,11 @@ async def text_to_image(
 
                     del image
 
-                    # Update progress after each image
+                    # Per-image progress (useful when num_samples > 1)
                     if num_samples > 1:
                         _jobs[request_id].progress = {"current": i + 1, "total": num_samples}
 
-            # Clear progress when all images are done (only reached in sequential branch)
+            # Clear progress when all images are done
             _jobs[request_id].progress = None
 
             urls = [f"/download/{request_id}/output_{i}.png" for i in range(len(paths))]
@@ -987,7 +1042,8 @@ async def edit_image(
                 )
                 if negative_prompt:
                     pipe_kwargs["negative_prompt"] = negative_prompt
-                output = pipe(**pipe_kwargs).images[0]
+                with _DiffusersTqdmMonitor(request_id):
+                    output = pipe(**pipe_kwargs).images[0]
                 path = save_image(output, req_dir, f"result_{i}.png")
                 paths.append(path)
 
@@ -1094,14 +1150,15 @@ async def edit_multi_images(
             if DEVICE == "cuda":
                 torch.cuda.reset_peak_memory_stats()
             logger.info("Editing stitched image...")
-            output_stitched = pipe(
-                image=input_images_pil,
-                prompt=prompt,
-                num_inference_steps=steps,
-                true_cfg_scale=cfg_scale,
-                generator=generator,
-                num_images_per_prompt=1
-            ).images[0]
+            with _DiffusersTqdmMonitor(request_id):
+                output_stitched = pipe(
+                    image=input_images_pil,
+                    prompt=prompt,
+                    num_inference_steps=steps,
+                    true_cfg_scale=cfg_scale,
+                    generator=generator,
+                    num_images_per_prompt=1
+                ).images[0]
 
             output_filename = "result_stitched.png"
             save_image(output_stitched, req_dir, output_filename)
@@ -1217,16 +1274,17 @@ async def change_angle(
             for key, prompt_str in prompts_map.items():
                 logger.info(f"Generating view: {key} ({prompt_str})")
                 generator = torch.Generator(device=DEVICE).manual_seed(seed)
-                out_img = pipe(
-                    image=[img_obj],
-                    prompt=prompt_str,
-                    height=1024,
-                    width=1024,
-                    num_inference_steps=4,
-                    generator=generator,
-                    guidance_scale=1.0,
-                    num_images_per_prompt=1,
-                ).images[0]
+                with _DiffusersTqdmMonitor(request_id):
+                    out_img = pipe(
+                        image=[img_obj],
+                        prompt=prompt_str,
+                        height=1024,
+                        width=1024,
+                        num_inference_steps=4,
+                        generator=generator,
+                        guidance_scale=1.0,
+                        num_images_per_prompt=1,
+                    ).images[0]
                 filename = f"output_{key}.png"
                 save_image(out_img, req_dir, filename)
                 results[key] = f"/download/{request_id}/{filename}"
