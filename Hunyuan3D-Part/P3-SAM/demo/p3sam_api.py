@@ -167,12 +167,16 @@ os.environ.setdefault(
     "expandable_segments:True,max_split_size_mb:512",
 )
 
+import io
 import random
 import shutil
+import sys
+import threading
 import tempfile
 import uuid
 import trimesh
 import gc  # 引入 garbage collection
+import re
 import numpy as np
 import torch # 引入 torch 以控制顯存
 import asyncio
@@ -469,11 +473,12 @@ SUPPORTED_MESH_EXTENSIONS = {'.glb', '.ply', '.obj'}
 @dataclass
 class JobRecord:
     job_id: str
-    status: str          # "queued" | "processing" | "completed" | "failed"
+    status: str          # "queued" | stage name | "completed" | "failed"
     created_at: datetime.datetime
     result: Optional[Any] = None
     error: Optional[dict] = None
     output_dir: Optional[str] = None
+    progress: Optional[dict[str, int]] = None  # {"current": N, "total": M} or None
 
 _jobs: dict[str, JobRecord] = {}
 
@@ -878,7 +883,48 @@ async def segment_3d(
         # 3. Build sync function: GPU inference + GLB export (runs inside threadpool).
         #    Everything that depends on face_ids / export_mesh is consolidated here
         #    so the job result is the complete response dict.
+        class _SegmentingMonitor:
+            """Thread-safe stdout monitor that parses "漏掉mask: XX%" tqdm lines."""
+            _RE = re.compile(r"漏掉mask:\s+(\d+)%")
+
+            def __init__(self, total: int):
+                self._lock = threading.Lock()
+                self._buf = io.StringIO()
+                self._thread: threading.Thread | None = None
+                self._stop = threading.Event()
+                self._total = total
+
+            def _read_loop(self, job_id: str):
+                pos = 0
+                while not self._stop.is_set():
+                    time.sleep(0.1)
+                    with self._lock:
+                        self._buf.seek(pos)
+                        chunk = self._buf.read()
+                        pos += len(chunk)
+                        for line in chunk.splitlines():
+                            m = self._RE.search(line)
+                            if m:
+                                pct = int(m.group(1))
+                                # tqdm prints 0%..100%, map to current prompt index
+                                current = int(round(pct / 100.0 * self._total))
+                                _jobs[job_id].progress = {"current": current, "total": self._total}
+
+            def __enter__(self):
+                self._old_stdout = sys.stdout
+                sys.stdout = self._buf
+                self._thread = threading.Thread(target=self._read_loop, args=(request_id,), daemon=True)
+                self._thread.start()
+                return self
+
+            def __exit__(self, *args):
+                self._stop.set()
+                if self._thread:
+                    self._thread.join(timeout=2)
+                sys.stdout = self._old_stdout
+
         def run_inference_sync():
+            _jobs[request_id].status = "segmenting"
             cache_key = (point_num, prompt_num, threshold, post_process)
             try:
                 _model = _model_cache.get(cache_key)
@@ -898,16 +944,17 @@ async def segment_3d(
 
                 set_seed(seed)
                 logger.info("P3SAM model start segmentation.")
-                _aabb, _face_ids, _final_mesh = _model.predict_aabb(
-                    inference_mesh,
-                    save_path=job_dir,
-                    save_mid_res=False,
-                    show_info=True,
-                    clean_mesh_flag=effective_clean_mesh,
-                    seed=seed,
-                    prompt_bs=prompt_bs,
-                    is_parallel=False,
-                )
+                with _SegmentingMonitor(prompt_num):
+                    _aabb, _face_ids, _final_mesh = _model.predict_aabb(
+                        inference_mesh,
+                        save_path=job_dir,
+                        save_mid_res=False,
+                        show_info=True,
+                        clean_mesh_flag=effective_clean_mesh,
+                        seed=seed,
+                        prompt_bs=prompt_bs,
+                        is_parallel=False,
+                    )
                 logger.info("Segmentation done.")
 
                 if torch.cuda.is_available():
@@ -928,6 +975,7 @@ async def segment_3d(
                     export_mesh = _final_mesh
 
                 # GLB export (CPU work, consolidated here so result dict is complete)
+                _jobs[request_id].status = "exporting"
                 unique_ids = np.unique(_face_ids)
                 part_ids = [int(uid) for uid in unique_ids if uid >= 0]
                 num_parts = len(part_ids)
@@ -956,6 +1004,7 @@ async def segment_3d(
                     logger.info(f"Exported {num_parts} color-coded parts (no texture).")
 
                 flush_gpu()
+                _jobs[request_id].progress = None
                 return {
                     "segmented_glb": f"/download/{request_id}/segmented_output_parts.glb",
                     "request_id": request_id,
@@ -970,6 +1019,7 @@ async def segment_3d(
                 _model_cache.evict()
                 raise
 
+        _jobs[request_id].status = "loading"
         try:
             queue_pos = await _submit_to_gpu_worker(run_inference_sync, request_id, job_dir)
         except HTTPException:
@@ -1013,6 +1063,7 @@ async def get_job_status(job_id: str):
         "status": job.status,
         "queue_position": queue_position,
         "created_at": job.created_at.isoformat(),
+        "progress": job.progress,
         "result": job.result,
         "error": job.error,
     }

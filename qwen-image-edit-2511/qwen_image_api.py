@@ -232,11 +232,12 @@ MAX_SEED = 2147483647
 @dataclass
 class JobRecord:
     job_id: str
-    status: str          # "queued" | "processing" | "completed" | "failed"
+    status: str          # "queued" | stage name | "completed" | "failed"
     created_at: datetime.datetime
     result: Optional[Any] = None
     error: Optional[dict] = None
     output_dir: Optional[str] = None
+    progress: Optional[dict[str, int]] = None  # {"current": N, "total": M} or None
 
 _jobs: dict[str, JobRecord] = {}
 
@@ -332,6 +333,8 @@ async def _sticky_dispatcher_loop() -> None:
         # ── Execute ──────────────────────────────────────────────────────
         async with _gpu_semaphore:
             _gpu_processing = True
+            # Stage is set to specific name by the sync function; "processing"
+            # is kept as the initial placeholder so the field is never empty.
             _jobs[request_id].status = "processing"
             try:
                 result = await run_in_threadpool(sync_fn)
@@ -798,6 +801,7 @@ async def text_to_image(
     logger.info(f"[Text2Img] id={request_id} prompt={prompt[:60]!r} size={width}x{height} samples={num_samples}")
 
     def run_inference():
+        _jobs[request_id].status = "sampling"
         try:
             pipe = _model_cache.get("text2img")
             if pipe is None:
@@ -883,6 +887,13 @@ async def text_to_image(
 
                     del image
 
+                    # Update progress after each image
+                    if num_samples > 1:
+                        _jobs[request_id].progress = {"current": i + 1, "total": num_samples}
+
+            # Clear progress when all images are done (only reached in sequential branch)
+            _jobs[request_id].progress = None
+
             urls = [f"/download/{request_id}/output_{i}.png" for i in range(len(paths))]
             flush_gpu()
             return {
@@ -940,6 +951,7 @@ async def edit_image(
     logger.info(f"[Edit] id={request_id} prompt={prompt!r} samples={num_samples}")
 
     def run_inference():
+        _jobs[request_id].status = "sampling"
         try:
             pipe = _model_cache.get("edit")
             if pipe is None:
@@ -993,7 +1005,12 @@ async def edit_image(
                 
                 del output
 
+                # Update progress after each image
+                if num_samples > 1:
+                    _jobs[request_id].progress = {"current": i + 1, "total": num_samples}
+
             del img_obj
+            _jobs[request_id].progress = None
             result_urls = [f"/download/{request_id}/result_{i}.png" for i in range(len(paths))]
             flush_gpu()
             return {
@@ -1058,6 +1075,7 @@ async def edit_multi_images(
         input_urls.append(f"/download/{request_id}/{filename}")
 
     def run_inference():
+        _jobs[request_id].status = "sampling"
         try:
             pipe = _model_cache.get("edit")
             if pipe is None:
@@ -1161,6 +1179,7 @@ async def change_angle(
         prompts_map["custom"] = build_angle_prompt(azimuth, elevation, distance)
 
     def run_inference():
+        _jobs[request_id].status = "sampling"
         try:
             pipe = _model_cache.get("angle")
             if pipe is None:
@@ -1277,6 +1296,7 @@ async def get_job_status(job_id: str):
         "status": job.status,
         "queue_position": queue_position,
         "created_at": job.created_at.isoformat(),
+        "progress": job.progress,
         "result": job.result,
         "error": job.error,
     }
