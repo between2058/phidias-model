@@ -1,4 +1,6 @@
+import io
 import os
+import sys
 
 # Must be set before importing torch — switches CUDA allocator to expandable
 # segments (VMM-backed), which allows much finer-grained memory return to the
@@ -11,6 +13,7 @@ os.environ.setdefault(
 )
 
 import shutil
+import threading
 import tempfile
 import uuid
 import gc
@@ -188,11 +191,12 @@ pipeline = None
 @dataclass
 class JobRecord:
     job_id: str
-    status: str          # "queued" | "processing" | "completed" | "failed"
+    status: str          # "queued" | stage name | "completed" | "failed"
     created_at: datetime.datetime
     result: Optional[Any] = None
     error: Optional[dict] = None
     output_dir: Optional[str] = None
+    progress: Optional[dict[str, int]] = None  # {"current": N, "total": M} or None
 
 _jobs: dict[str, JobRecord] = {}
 
@@ -526,6 +530,101 @@ def _build_pipeline_sync(images, request_id, output_dir, seed, simplify, texture
     The returned function runs inside ThreadPoolExecutor via the GPU worker.
     It returns the result dict that will be stored in _jobs[request_id].result.
     """
+
+    class _TqdmMonitor:
+        """Thread-safe stdout/stderr monitor that parses tqdm progress lines.
+
+        Captures both sys.stdout and sys.stderr into a shared StringIO buffer,
+        then a background thread reads and regex-matches "Sampling:  XX/XX" lines
+        to update job progress in _jobs.
+
+        tqdm writes to stderr by default — we intercept both streams so that
+        progress tracking works in any non-interactive (e.g. container) environment.
+        """
+        import re as _re
+        _SAMPLING_RE = _re.compile(r"Sampling:\s+(\d+)/(\d+)")
+
+        class _BothStream:
+            """Writable stream that writes to a StringIO buffer and optionally
+            to the original stdout/stderr (for logging actual output).
+
+            Set `pass_through` to False to suppress all output (silent mode).
+            """
+            def __init__(self, buf, real_stream, lock, pass_through=False):
+                self._buf = buf
+                self._real = real_stream
+                self._lock = lock
+                self._pass_through = pass_through
+
+            def write(self, data):
+                with self._lock:
+                    self._buf.write(data)
+                if self._pass_through:
+                    self._real.write(data)
+                return len(data)
+
+            def flush(self):
+                with self._lock:
+                    self._buf.flush()
+                if self._pass_through:
+                    self._real.flush()
+
+            def isatty(self):
+                return False  # ensures tqdm knows it's not a real TTY and still outputs
+
+            @property
+            def encoding(self):
+                return getattr(self._real, "encoding", "utf-8")
+
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._buf = io.StringIO()
+            self._thread: threading.Thread | None = None
+            self._stop = threading.Event()
+            self._ss_total = ss_sampling_steps
+            self._slat_total = slat_sampling_steps
+            self._old_stdout = None
+            self._old_stderr = None
+
+        def _read_loop(self, job_id: str):
+            pos = 0
+            while not self._stop.is_set():
+                time.sleep(0.1)
+                with self._lock:
+                    self._buf.seek(pos)
+                    chunk = self._buf.read()
+                    pos += len(chunk)
+                    for line in chunk.splitlines():
+                        m = self._SAMPLING_RE.search(line)
+                        if m:
+                            step = int(m.group(1))
+                            total = int(m.group(2))
+                            # SS sampler: progress 0 → ss_total; SLAT: ss_total → ss_total+slat_total
+                            if total == self._ss_total:
+                                # First sampler
+                                current = step
+                            else:
+                                # Second sampler — accumulate
+                                current = self._ss_total + step
+                            total_steps = self._ss_total + self._slat_total
+                            _jobs[job_id].progress = {"current": current, "total": total_steps}
+
+        def __enter__(self):
+            self._old_stdout = sys.stdout
+            self._old_stderr = sys.stderr
+            sys.stdout = self._BothStream(self._buf, self._old_stdout, self._lock, pass_through=False)
+            sys.stderr = self._BothStream(self._buf, self._old_stderr, self._lock, pass_through=False)
+            self._thread = threading.Thread(target=self._read_loop, args=(request_id,), daemon=True)
+            self._thread.start()
+            return self
+
+        def __exit__(self, *args):
+            self._stop.set()
+            if self._thread:
+                self._thread.join(timeout=2)
+            sys.stdout = self._old_stdout
+            sys.stderr = self._old_stderr
+
     def run_all_sync():
         global pipeline
 
@@ -540,6 +639,7 @@ def _build_pipeline_sync(images, request_id, output_dir, seed, simplify, texture
     def _run_all_sync_inner():
         global pipeline
 
+        _jobs[request_id].status = "preprocessing"
         ensure_model_loaded()
         app_logger.info(f"開始處理請求 {request_id}")
 
@@ -557,21 +657,23 @@ def _build_pipeline_sync(images, request_id, output_dir, seed, simplify, texture
         app_logger.info(f"預處理完成，圖片尺寸: {processed_images[0].size}")
 
         app_logger.info("[Step 2] 開始 3D 生成...")
-        outputs, _, _ = pipeline.run(
-            image=processed_images,
-            seed=seed,
-            formats=["gaussian", "mesh"],
-            preprocess_image=False,
-            sparse_structure_sampler_params={
-                "steps": ss_sampling_steps,
-                "cfg_strength": ss_guidance_strength,
-            },
-            slat_sampler_params={
-                "steps": slat_sampling_steps,
-                "cfg_strength": slat_guidance_strength,
-            },
-            mode=multiimage_algo,
-        )
+        _jobs[request_id].status = "generating"
+        with _TqdmMonitor():
+            outputs, _, _ = pipeline.run(
+                image=processed_images,
+                seed=seed,
+                formats=["gaussian", "mesh"],
+                preprocess_image=False,
+                sparse_structure_sampler_params={
+                    "steps": ss_sampling_steps,
+                    "cfg_strength": ss_guidance_strength,
+                },
+                slat_sampler_params={
+                    "steps": slat_sampling_steps,
+                    "cfg_strength": slat_guidance_strength,
+                },
+                mode=multiimage_algo,
+            )
 
         if torch.cuda.is_available():
             peak_gb = torch.cuda.max_memory_allocated() / 1024**3
@@ -584,6 +686,7 @@ def _build_pipeline_sync(images, request_id, output_dir, seed, simplify, texture
                 f"current_after={curr_gb:.2f} GB"
             )
 
+        _jobs[request_id].status = "rendering"
         video_gs = render_utils.render_video(outputs['gaussian'][0], num_frames=120)['color']
         video_gs_path = os.path.join(output_dir, "gs.mp4")
         imageio.mimsave(video_gs_path, video_gs, fps=15)
@@ -595,6 +698,7 @@ def _build_pipeline_sync(images, request_id, output_dir, seed, simplify, texture
         video_rf_path = os.path.join(output_dir, "rf.mp4")
         shutil.copy(video_gs_path, video_rf_path)
 
+        _jobs[request_id].status = "exporting"
         gs = outputs['gaussian'][0]
         mesh = outputs['mesh'][0]
         glb = postprocessing_utils.to_glb(gs, mesh, simplify=simplify, texture_size=texture_size, verbose=False)
@@ -604,6 +708,7 @@ def _build_pipeline_sync(images, request_id, output_dir, seed, simplify, texture
         ply_path = os.path.join(output_dir, "output.ply")
         gs.save_ply(ply_path)
 
+        _jobs[request_id].progress = None
         flush_gpu()
 
         return {
@@ -814,6 +919,7 @@ async def get_job_status(job_id: str):
         "status": job.status,
         "queue_position": queue_position,
         "created_at": job.created_at.isoformat(),
+        "progress": job.progress,
         "result": job.result,
         "error": job.error,
     }

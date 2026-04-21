@@ -1,9 +1,14 @@
 import asyncio
 import datetime
 import gc
+import io
 import logging
 import logging.handlers
 import os
+import re
+import sys
+import threading
+import time
 
 # Must be set before importing torch — switches CUDA allocator to expandable
 # segments (VMM-backed), which allows much finer-grained memory return to the
@@ -232,11 +237,12 @@ MAX_SEED = 2147483647
 @dataclass
 class JobRecord:
     job_id: str
-    status: str          # "queued" | "processing" | "completed" | "failed"
+    status: str          # "queued" | stage name | "completed" | "failed"
     created_at: datetime.datetime
     result: Optional[Any] = None
     error: Optional[dict] = None
     output_dir: Optional[str] = None
+    progress: Optional[dict[str, int]] = None  # {"current": N, "total": M} or None
 
 _jobs: dict[str, JobRecord] = {}
 
@@ -332,6 +338,8 @@ async def _sticky_dispatcher_loop() -> None:
         # ── Execute ──────────────────────────────────────────────────────
         async with _gpu_semaphore:
             _gpu_processing = True
+            # Stage is set to specific name by the sync function; "processing"
+            # is kept as the initial placeholder so the field is never empty.
             _jobs[request_id].status = "processing"
             try:
                 result = await run_in_threadpool(sync_fn)
@@ -561,6 +569,100 @@ class _ModelCache:
         self._pipe = None
         self._key = None
         flush_gpu()
+
+
+class _DiffusersTqdmMonitor:
+    """Thread-safe stdout/stderr monitor that parses diffusers tqdm progress lines.
+
+    Captures both sys.stdout and sys.stderr into a shared StringIO buffer,
+    then a background thread reads and regex-matches "N/M" progress lines
+    to update job progress in _jobs.
+
+    tqdm writes to stderr by default — we intercept both streams so that
+    progress tracking works in any non-interactive (e.g. container) environment.
+
+    Diffusers tqdm formats look like:
+      50%|█████████████| 25/50 [00:12<00:51,  1.08s/it]
+    where the first number is the current step (1-based in display, 0-based in code).
+    """
+    _STEP_RE = re.compile(r"\s(\d+)/(\d+)\s+\[")
+
+    def __init__(self, job_id: str):
+        self._job_id = job_id
+        self._lock = threading.Lock()
+        self._buf = io.StringIO()
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._old_stdout: Any = None
+        self._old_stderr: Any = None
+
+    class _BothStream:
+        """Writable stream that writes to a StringIO buffer and optionally
+        to the original stdout/stderr (for logging actual output).
+
+        Set `pass_through` to False to suppress all output (silent mode).
+        """
+        def __init__(self, buf: io.StringIO, real_stream: Any, lock: threading.Lock,
+                     pass_through: bool = False):
+            self._buf = buf
+            self._real = real_stream
+            self._lock = lock
+            self._pass_through = pass_through
+
+        def write(self, data: str) -> int:
+            with self._lock:
+                self._buf.write(data)
+            if self._pass_through:
+                self._real.write(data)
+            return len(data)
+
+        def flush(self) -> None:
+            with self._lock:
+                self._buf.flush()
+            if self._pass_through:
+                self._real.flush()
+
+        def isatty(self) -> bool:
+            return False  # ensures tqdm knows it's not a real TTY and still outputs
+
+        @property
+        def encoding(self) -> str:
+            return getattr(self._real, "encoding", "utf-8")
+
+    def _read_loop(self):
+        # Read from the shared buffer; position is always at EOF of what was
+        # written so far.  Seeking to EOF then reading gives us all new bytes.
+        pos = 0
+        while not self._stop.is_set():
+            time.sleep(0.1)
+            with self._lock:
+                self._buf.seek(pos)
+                chunk = self._buf.read()
+                pos += len(chunk)
+                for line in chunk.splitlines():
+                    m = self._STEP_RE.search(line)
+                    if m:
+                        current = int(m.group(1))
+                        total = int(m.group(2))
+                        _jobs[self._job_id].progress = {"current_step": current, "total_steps": total}
+
+    def __enter__(self):
+        self._old_stdout = sys.stdout
+        self._old_stderr = sys.stderr
+        # Replace BOTH streams with our dual-writer so tqdm (stderr) and any
+        # stdout writes during inference all land in the same buffer.
+        sys.stdout = self._BothStream(self._buf, self._old_stdout, self._lock, pass_through=False)
+        sys.stderr = self._BothStream(self._buf, self._old_stderr, self._lock, pass_through=False)
+        self._thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        sys.stdout = self._old_stdout
+        sys.stderr = self._old_stderr
 
 
 _model_cache = _ModelCache()
@@ -798,6 +900,7 @@ async def text_to_image(
     logger.info(f"[Text2Img] id={request_id} prompt={prompt[:60]!r} size={width}x{height} samples={num_samples}")
 
     def run_inference():
+        _jobs[request_id].status = "sampling"
         try:
             pipe = _model_cache.get("text2img")
             if pipe is None:
@@ -832,16 +935,17 @@ async def text_to_image(
                     chunk_size = len(batch_seeds)
                     generators = [torch.Generator(device=DEVICE).manual_seed(s) for s in batch_seeds]
                     logger.info(f"  chunk {chunk_idx + 1}/{n_chunks}: {chunk_size} image(s)")
-                    chunk_images = pipe(
-                        prompt=prompt,
-                        negative_prompt=negative_prompt,
-                        width=width,
-                        height=height,
-                        num_inference_steps=num_steps,
-                        true_cfg_scale=cfg_scale,
-                        num_images_per_prompt=chunk_size,
-                        generator=generators,
-                    ).images
+                    with _DiffusersTqdmMonitor(request_id):
+                        chunk_images = pipe(
+                            prompt=prompt,
+                            negative_prompt=negative_prompt,
+                            width=width,
+                            height=height,
+                            num_inference_steps=num_steps,
+                            true_cfg_scale=cfg_scale,
+                            num_images_per_prompt=chunk_size,
+                            generator=generators,
+                        ).images
                     for j, img in enumerate(chunk_images):
                         path = save_image(img, req_dir, f"output_{batch_start + j}.png")
                         paths.append(path)
@@ -857,15 +961,16 @@ async def text_to_image(
                 for i, seed_i in enumerate(seeds):
                     generator = torch.Generator(device=DEVICE).manual_seed(seed_i)
                     logger.info(f"Generating image {i+1}/{num_samples} (seed={seed_i})")
-                    image = pipe(
-                        prompt=prompt,
-                        negative_prompt=negative_prompt,
-                        width=width,
-                        height=height,
-                        num_inference_steps=num_steps,
-                        true_cfg_scale=cfg_scale,
-                        generator=generator
-                    ).images[0]
+                    with _DiffusersTqdmMonitor(request_id):
+                        image = pipe(
+                            prompt=prompt,
+                            negative_prompt=negative_prompt,
+                            width=width,
+                            height=height,
+                            num_inference_steps=num_steps,
+                            true_cfg_scale=cfg_scale,
+                            generator=generator
+                        ).images[0]
                     path = save_image(image, req_dir, f"output_{i}.png")
                     paths.append(path)
 
@@ -882,6 +987,13 @@ async def text_to_image(
                         torch.cuda.reset_peak_memory_stats()
 
                     del image
+
+                    # Per-image progress (useful when num_samples > 1)
+                    if num_samples > 1:
+                        _jobs[request_id].progress = {"current": i + 1, "total": num_samples}
+
+            # Clear progress when all images are done
+            _jobs[request_id].progress = None
 
             urls = [f"/download/{request_id}/output_{i}.png" for i in range(len(paths))]
             flush_gpu()
@@ -940,6 +1052,7 @@ async def edit_image(
     logger.info(f"[Edit] id={request_id} prompt={prompt!r} samples={num_samples}")
 
     def run_inference():
+        _jobs[request_id].status = "sampling"
         try:
             pipe = _model_cache.get("edit")
             if pipe is None:
@@ -975,7 +1088,8 @@ async def edit_image(
                 )
                 if negative_prompt:
                     pipe_kwargs["negative_prompt"] = negative_prompt
-                output = pipe(**pipe_kwargs).images[0]
+                with _DiffusersTqdmMonitor(request_id):
+                    output = pipe(**pipe_kwargs).images[0]
                 path = save_image(output, req_dir, f"result_{i}.png")
                 paths.append(path)
 
@@ -993,7 +1107,12 @@ async def edit_image(
                 
                 del output
 
+                # Update progress after each image
+                if num_samples > 1:
+                    _jobs[request_id].progress = {"current": i + 1, "total": num_samples}
+
             del img_obj
+            _jobs[request_id].progress = None
             result_urls = [f"/download/{request_id}/result_{i}.png" for i in range(len(paths))]
             flush_gpu()
             return {
@@ -1058,6 +1177,7 @@ async def edit_multi_images(
         input_urls.append(f"/download/{request_id}/{filename}")
 
     def run_inference():
+        _jobs[request_id].status = "sampling"
         try:
             pipe = _model_cache.get("edit")
             if pipe is None:
@@ -1076,14 +1196,15 @@ async def edit_multi_images(
             if DEVICE == "cuda":
                 torch.cuda.reset_peak_memory_stats()
             logger.info("Editing stitched image...")
-            output_stitched = pipe(
-                image=input_images_pil,
-                prompt=prompt,
-                num_inference_steps=steps,
-                true_cfg_scale=cfg_scale,
-                generator=generator,
-                num_images_per_prompt=1
-            ).images[0]
+            with _DiffusersTqdmMonitor(request_id):
+                output_stitched = pipe(
+                    image=input_images_pil,
+                    prompt=prompt,
+                    num_inference_steps=steps,
+                    true_cfg_scale=cfg_scale,
+                    generator=generator,
+                    num_images_per_prompt=1
+                ).images[0]
 
             output_filename = "result_stitched.png"
             save_image(output_stitched, req_dir, output_filename)
@@ -1161,6 +1282,7 @@ async def change_angle(
         prompts_map["custom"] = build_angle_prompt(azimuth, elevation, distance)
 
     def run_inference():
+        _jobs[request_id].status = "sampling"
         try:
             pipe = _model_cache.get("angle")
             if pipe is None:
@@ -1198,16 +1320,17 @@ async def change_angle(
             for key, prompt_str in prompts_map.items():
                 logger.info(f"Generating view: {key} ({prompt_str})")
                 generator = torch.Generator(device=DEVICE).manual_seed(seed)
-                out_img = pipe(
-                    image=[img_obj],
-                    prompt=prompt_str,
-                    height=1024,
-                    width=1024,
-                    num_inference_steps=4,
-                    generator=generator,
-                    guidance_scale=1.0,
-                    num_images_per_prompt=1,
-                ).images[0]
+                with _DiffusersTqdmMonitor(request_id):
+                    out_img = pipe(
+                        image=[img_obj],
+                        prompt=prompt_str,
+                        height=1024,
+                        width=1024,
+                        num_inference_steps=4,
+                        generator=generator,
+                        guidance_scale=1.0,
+                        num_images_per_prompt=1,
+                    ).images[0]
                 filename = f"output_{key}.png"
                 save_image(out_img, req_dir, filename)
                 results[key] = f"/download/{request_id}/{filename}"
@@ -1277,6 +1400,7 @@ async def get_job_status(job_id: str):
         "status": job.status,
         "queue_position": queue_position,
         "created_at": job.created_at.isoformat(),
+        "progress": job.progress,
         "result": job.result,
         "error": job.error,
     }
