@@ -532,13 +532,49 @@ def _build_pipeline_sync(images, request_id, output_dir, seed, simplify, texture
     """
 
     class _TqdmMonitor:
-        """Thread-safe stdout monitor that parses tqdm progress lines.
+        """Thread-safe stdout/stderr monitor that parses tqdm progress lines.
 
-        Captures sys.stdout into a StringIO buffer, then a background thread
-        reads and regex-matches "Sampling:  XX/XX" lines to update job progress.
+        Captures both sys.stdout and sys.stderr into a shared StringIO buffer,
+        then a background thread reads and regex-matches "Sampling:  XX/XX" lines
+        to update job progress in _jobs.
+
+        tqdm writes to stderr by default — we intercept both streams so that
+        progress tracking works in any non-interactive (e.g. container) environment.
         """
         import re as _re
         _SAMPLING_RE = _re.compile(r"Sampling:\s+(\d+)/(\d+)")
+
+        class _BothStream:
+            """Writable stream that writes to a StringIO buffer and optionally
+            to the original stdout/stderr (for logging actual output).
+
+            Set `pass_through` to False to suppress all output (silent mode).
+            """
+            def __init__(self, buf, real_stream, lock, pass_through=False):
+                self._buf = buf
+                self._real = real_stream
+                self._lock = lock
+                self._pass_through = pass_through
+
+            def write(self, data):
+                with self._lock:
+                    self._buf.write(data)
+                if self._pass_through:
+                    self._real.write(data)
+                return len(data)
+
+            def flush(self):
+                with self._lock:
+                    self._buf.flush()
+                if self._pass_through:
+                    self._real.flush()
+
+            def isatty(self):
+                return False  # ensures tqdm knows it's not a real TTY and still outputs
+
+            @property
+            def encoding(self):
+                return getattr(self._real, "encoding", "utf-8")
 
         def __init__(self):
             self._lock = threading.Lock()
@@ -547,6 +583,8 @@ def _build_pipeline_sync(images, request_id, output_dir, seed, simplify, texture
             self._stop = threading.Event()
             self._ss_total = ss_sampling_steps
             self._slat_total = slat_sampling_steps
+            self._old_stdout = None
+            self._old_stderr = None
 
         def _read_loop(self, job_id: str):
             pos = 0
@@ -573,7 +611,9 @@ def _build_pipeline_sync(images, request_id, output_dir, seed, simplify, texture
 
         def __enter__(self):
             self._old_stdout = sys.stdout
-            sys.stdout = self._buf
+            self._old_stderr = sys.stderr
+            sys.stdout = self._BothStream(self._buf, self._old_stdout, self._lock, pass_through=False)
+            sys.stderr = self._BothStream(self._buf, self._old_stderr, self._lock, pass_through=False)
             self._thread = threading.Thread(target=self._read_loop, args=(request_id,), daemon=True)
             self._thread.start()
             return self
@@ -583,6 +623,7 @@ def _build_pipeline_sync(images, request_id, output_dir, seed, simplify, texture
             if self._thread:
                 self._thread.join(timeout=2)
             sys.stdout = self._old_stdout
+            sys.stderr = self._old_stderr
 
     def run_all_sync():
         global pipeline

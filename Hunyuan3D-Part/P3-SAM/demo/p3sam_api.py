@@ -884,8 +884,48 @@ async def segment_3d(
         #    Everything that depends on face_ids / export_mesh is consolidated here
         #    so the job result is the complete response dict.
         class _SegmentingMonitor:
-            """Thread-safe stdout monitor that parses "漏掉mask: XX%" tqdm lines."""
+            """Thread-safe stdout/stderr monitor that parses "漏掉mask: XX%" tqdm lines.
+
+            Captures both sys.stdout and sys.stderr into a shared StringIO buffer,
+            then a background thread reads and regex-matches progress lines to update
+            job progress in _jobs.
+
+            tqdm writes to stderr by default — we intercept both streams so that
+            progress tracking works in any non-interactive (e.g. container) environment.
+            """
             _RE = re.compile(r"漏掉mask:\s+(\d+)%")
+
+            class _BothStream:
+                """Writable stream that writes to a StringIO buffer and optionally
+                to the original stdout/stderr (for logging actual output).
+
+                Set `pass_through` to False to suppress all output (silent mode).
+                """
+                def __init__(self, buf, real_stream, lock, pass_through=False):
+                    self._buf = buf
+                    self._real = real_stream
+                    self._lock = lock
+                    self._pass_through = pass_through
+
+                def write(self, data):
+                    with self._lock:
+                        self._buf.write(data)
+                    if self._pass_through:
+                        self._real.write(data)
+                    return len(data)
+
+                def flush(self):
+                    with self._lock:
+                        self._buf.flush()
+                    if self._pass_through:
+                        self._real.flush()
+
+                def isatty(self):
+                    return False  # ensures tqdm knows it's not a real TTY and still outputs
+
+                @property
+                def encoding(self):
+                    return getattr(self._real, "encoding", "utf-8")
 
             def __init__(self, total: int):
                 self._lock = threading.Lock()
@@ -893,6 +933,8 @@ async def segment_3d(
                 self._thread: threading.Thread | None = None
                 self._stop = threading.Event()
                 self._total = total
+                self._old_stdout = None
+                self._old_stderr = None
 
             def _read_loop(self, job_id: str):
                 pos = 0
@@ -912,7 +954,9 @@ async def segment_3d(
 
             def __enter__(self):
                 self._old_stdout = sys.stdout
-                sys.stdout = self._buf
+                self._old_stderr = sys.stderr
+                sys.stdout = self._BothStream(self._buf, self._old_stdout, self._lock, pass_through=False)
+                sys.stderr = self._BothStream(self._buf, self._old_stderr, self._lock, pass_through=False)
                 self._thread = threading.Thread(target=self._read_loop, args=(request_id,), daemon=True)
                 self._thread.start()
                 return self
@@ -922,6 +966,7 @@ async def segment_3d(
                 if self._thread:
                     self._thread.join(timeout=2)
                 sys.stdout = self._old_stdout
+                sys.stderr = self._old_stderr
 
         def run_inference_sync():
             _jobs[request_id].status = "segmenting"

@@ -572,10 +572,14 @@ class _ModelCache:
 
 
 class _DiffusersTqdmMonitor:
-    """Thread-safe stdout monitor that parses diffusers tqdm progress lines.
+    """Thread-safe stdout/stderr monitor that parses diffusers tqdm progress lines.
 
-    Captures sys.stdout into a StringIO buffer, then a background thread
-    reads and regex-matches "N/M" progress lines to update job progress.
+    Captures both sys.stdout and sys.stderr into a shared StringIO buffer,
+    then a background thread reads and regex-matches "N/M" progress lines
+    to update job progress in _jobs.
+
+    tqdm writes to stderr by default — we intercept both streams so that
+    progress tracking works in any non-interactive (e.g. container) environment.
 
     Diffusers tqdm formats look like:
       50%|█████████████| 25/50 [00:12<00:51,  1.08s/it]
@@ -589,8 +593,45 @@ class _DiffusersTqdmMonitor:
         self._buf = io.StringIO()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._old_stdout: Any = None
+        self._old_stderr: Any = None
+
+    class _BothStream:
+        """Writable stream that writes to a StringIO buffer and optionally
+        to the original stdout/stderr (for logging actual output).
+
+        Set `pass_through` to False to suppress all output (silent mode).
+        """
+        def __init__(self, buf: io.StringIO, real_stream: Any, lock: threading.Lock,
+                     pass_through: bool = False):
+            self._buf = buf
+            self._real = real_stream
+            self._lock = lock
+            self._pass_through = pass_through
+
+        def write(self, data: str) -> int:
+            with self._lock:
+                self._buf.write(data)
+            if self._pass_through:
+                self._real.write(data)
+            return len(data)
+
+        def flush(self) -> None:
+            with self._lock:
+                self._buf.flush()
+            if self._pass_through:
+                self._real.flush()
+
+        def isatty(self) -> bool:
+            return False  # ensures tqdm knows it's not a real TTY and still outputs
+
+        @property
+        def encoding(self) -> str:
+            return getattr(self._real, "encoding", "utf-8")
 
     def _read_loop(self):
+        # Read from the shared buffer; position is always at EOF of what was
+        # written so far.  Seeking to EOF then reading gives us all new bytes.
         pos = 0
         while not self._stop.is_set():
             time.sleep(0.1)
@@ -607,7 +648,11 @@ class _DiffusersTqdmMonitor:
 
     def __enter__(self):
         self._old_stdout = sys.stdout
-        sys.stdout = self._buf
+        self._old_stderr = sys.stderr
+        # Replace BOTH streams with our dual-writer so tqdm (stderr) and any
+        # stdout writes during inference all land in the same buffer.
+        sys.stdout = self._BothStream(self._buf, self._old_stdout, self._lock, pass_through=False)
+        sys.stderr = self._BothStream(self._buf, self._old_stderr, self._lock, pass_through=False)
         self._thread = threading.Thread(target=self._read_loop, daemon=True)
         self._thread.start()
         return self
@@ -617,6 +662,7 @@ class _DiffusersTqdmMonitor:
         if self._thread:
             self._thread.join(timeout=2)
         sys.stdout = self._old_stdout
+        sys.stderr = self._old_stderr
 
 
 _model_cache = _ModelCache()
