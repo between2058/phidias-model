@@ -1064,10 +1064,16 @@ async def segment_3d(
                 _model_cache.evict()
                 raise
 
-        _jobs[request_id].status = "loading"
+        _jobs[request_id] = JobRecord(
+            job_id=request_id,
+            status="loading",
+            created_at=datetime.datetime.now(),
+            output_dir=job_dir,
+        )
         try:
             queue_pos = await _submit_to_gpu_worker(run_inference_sync, request_id, job_dir)
         except HTTPException:
+            _jobs.pop(request_id, None)
             shutil.rmtree(job_dir, ignore_errors=True)
             raise
         logger.info(f"[Segment] id={request_id} queued at position {queue_pos}")
