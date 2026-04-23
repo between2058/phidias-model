@@ -803,10 +803,14 @@ async def generate_batch_images(
         items.append((item_id, item_dir, Image.open(input_path), file.filename or f"image_{i}"))
 
     def run_batch_sync():
+        global _jobs
         batch_results = []
-        app_logger.info(f"[Batch Start] job={batch_request_id} count={len(items)}")
-        for item_id, item_dir, image, original_filename in items:
-            app_logger.info(f"  Processing: {original_filename}")
+        total = len(items)
+        app_logger.info(f"[Batch Start] job={batch_request_id} count={total}")
+        for i, (item_id, item_dir, image, original_filename) in enumerate(items):
+            # Update batch job progress to reflect current item being processed
+            _jobs[batch_request_id].progress = {"current": i + 1, "total": total}
+            app_logger.info(f"  Processing [{i+1}/{total}]: {original_filename}")
             try:
                 sync_fn = _build_pipeline_sync(
                     images=[image], request_id=item_id, output_dir=item_dir,
@@ -816,22 +820,35 @@ async def generate_batch_images(
                     multiimage_algo="stochastic",
                 )
                 result = sync_fn()
-                result["original_filename"] = original_filename
-                result["status"] = "success"
-                batch_results.append(result)
+                # Wrap result to match Qwen API format
+                batch_results.append({
+                    "status": "success",
+                    "request_id": item_id,
+                    "original_filename": original_filename,
+                    "urls": {
+                        "gaussian_video": result.get("gaussian_video"),
+                        "radiance_video": result.get("radiance_video"),
+                        "mesh_video": result.get("mesh_video"),
+                        "glb_file": result.get("glb_file"),
+                        "ply_file": result.get("ply_file"),
+                    },
+                })
             except Exception as e:
                 app_logger.error(f"  [{original_filename}] failed: {e}")
                 batch_results.append({
-                    "original_filename": original_filename,
                     "status": "failed",
+                    "request_id": item_id,
+                    "original_filename": original_filename,
                     "error": str(e),
                 })
         succeeded = sum(1 for r in batch_results if r.get("status") == "success")
-        app_logger.info(f"[Batch End] job={batch_request_id} succeeded={succeeded}/{len(items)}")
+        app_logger.info(f"[Batch End] job={batch_request_id} succeeded={succeeded}/{total}")
+        # Clear progress on completion
+        _jobs[batch_request_id].progress = None
         return {
-            "total_count": len(items),
+            "total_count": total,
             "succeeded": succeeded,
-            "failed": len(items) - succeeded,
+            "failed": total - succeeded,
             "results": batch_results,
         }
 
