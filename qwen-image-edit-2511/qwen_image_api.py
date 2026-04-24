@@ -1351,10 +1351,11 @@ async def change_angle(
 
             del img_obj
             flush_gpu()
+            # Add original image as output_front
+            results["output_front"] = f"/download/{request_id}/input.png"
             return {
                 "status": "success",
                 "request_id": request_id,
-                "input_url": f"/download/{request_id}/input.png",
                 "results": results,
             }
 
