@@ -644,7 +644,7 @@ class _DiffusersTqdmMonitor:
                     if m:
                         current = int(m.group(1))
                         total = int(m.group(2))
-                        _jobs[self._job_id].progress = {"current_step": current, "total_steps": total}
+                        _jobs[self._job_id].progress = {"current": current, "total": total}
 
     def __enter__(self):
         self._old_stdout = sys.stdout
