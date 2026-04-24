@@ -87,6 +87,32 @@ services:
     restart: unless-stopped
 
   # ─────────────────────────────────────────────────────────────────────────────
+  # HF Cache Cleaner — Periodic cleanup of HuggingFace cache tmp/refs
+  #
+  # Runs a simple loop to clean up every 6 hours:
+  #   - tmp/ directory (temporary download files)
+  #   - hubs/*/refs/ (stale version references)
+  #   - hubs/*/blobs/*.tmp (incomplete downloads)
+  #
+  # This runs on a schedule (default: every 6 hours) to match the API's
+  # 90-minute TTL cleanup logic — it keeps the HF cache lean without
+  # deleting actual model weights (which are needed on next startup).
+  #
+  # Usage:
+  #   CLEAN_INTERVAL_HOURS=12 docker compose up -d hf-cache-cleaner
+  # ─────────────────────────────────────────────────────────────────────────────
+  hf-cache-cleaner:
+    image: alpine:latest
+    container_name: hf-cache-cleaner
+    volumes:
+      - ${HF_CACHE_HOST_PATH}:/hf_cache:rw
+      - ./scripts/clean-hf-cache.sh:/clean.sh:ro
+    environment:
+      - CLEAN_INTERVAL_HOURS=${HF_CACHE_CLEAN_INTERVAL:-6}
+    command: ["/bin/sh", "/clean.sh"]
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────────────────────────────────────
   # 1. Qwen Image API — Text2Img / Image Editing
   # ─────────────────────────────────────────────────────────────────────────────
   qwen-image-api:
