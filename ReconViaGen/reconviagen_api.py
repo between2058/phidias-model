@@ -808,6 +808,13 @@ async def generate_batch_images(
         total = len(items)
         app_logger.info(f"[Batch Start] job={batch_request_id} count={total}")
         for i, (item_id, item_dir, image, original_filename) in enumerate(items):
+            # Create JobRecord for this item (required by _build_pipeline_sync)
+            _jobs[item_id] = JobRecord(
+                job_id=item_id,
+                status="queued",
+                created_at=datetime.datetime.now(),
+                output_dir=item_dir,
+            )
             # Update batch job progress to reflect current item being processed
             _jobs[batch_request_id].progress = {"current": i + 1, "total": total}
             app_logger.info(f"  Processing [{i+1}/{total}]: {original_filename}")
