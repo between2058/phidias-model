@@ -1,0 +1,16 @@
+# Web Framework
+fastapi==0.115.5
+uvicorn[standard]==0.32.1
+python-multipart==0.0.17
+
+# Data validation
+pydantic>=2.5.0
+
+# 3D mesh processing
+trimesh==4.0.8
+numpy==1.26.3
+scipy>=1.11.0
+Pillow>=10.0.0
+
+# USD (Universal Scene Description)
+usd-core>=24.8

@@ -3,10 +3,20 @@ version: "3.8"
 # =============================================================================
 # AI Services — Unified Docker Compose
 #
-# Combines three GPU services into a single orchestration:
-#   1. qwen-image-api   (port 8190) — Text/Image generation & editing
-#   2. reconviagen       (port 52069) — 3D reconstruction
-#   3. p3sam             (port 5001)  — 3D mesh segmentation
+# Combines GPU + CPU services into a single orchestration:
+#   1. qwen-image-api   (port 8190)  — Text/Image generation & editing  [GPU]
+#   2. reconviagen       (port 52069) — 3D reconstruction                [GPU, profile: reconviagen]
+#   3. trellis2          (port 52070) — 3D reconstruction                [GPU, profile: trellis2]
+#   4. p3sam             (port 5001)  — 3D mesh segmentation             [GPU]
+#   5. articulation      (port 52071) — GLB → USD articulation pipeline  [CPU]
+#
+# ── 3D Reconstruction Backend Switching ──────────────────────────────────────
+# reconviagen and trellis2 serve the same purpose (image → 3D mesh).
+# Use COMPOSE_PROFILES in .env to choose which one(s) to run:
+#
+#   COMPOSE_PROFILES=reconviagen            # ReconViaGen only
+#   COMPOSE_PROFILES=trellis2               # TRELLIS.2 only
+#   COMPOSE_PROFILES=reconviagen,trellis2   # both (requires separate GPUs)
 #
 # Entry point: all external traffic goes through nginx (rate limiter).
 # AI service ports are NOT exposed to the host directly.
@@ -15,7 +25,7 @@ version: "3.8"
 #
 # Quick start:
 #   cp .env.example .env
-#   $EDITOR .env                    # set paths for THIS machine
+#   $EDITOR .env                    # set paths & COMPOSE_PROFILES
 #   docker compose up -d
 #
 # Build all images:
@@ -27,6 +37,7 @@ version: "3.8"
 # Logs:
 #   docker compose logs -f
 #   docker compose logs -f reconviagen
+#   docker compose logs -f trellis2
 #
 # Check GPU inside a container:
 #   docker compose exec qwen-image-api nvidia-smi
@@ -34,7 +45,9 @@ version: "3.8"
 # Swagger UI (via nginx):
 #   http://localhost:8190/docs   (Qwen Image)
 #   http://localhost:52069/docs  (ReconViaGen)
+#   http://localhost:52070/docs  (TRELLIS.2)
 #   http://localhost:5001/docs   (P3-SAM)
+#   http://localhost:52071/docs  (Articulation)
 # =============================================================================
 
 networks:
@@ -56,16 +69,21 @@ services:
     ports:
       - "${QWEN_PORT:-8190}:8190"
       - "${RECONVIAGEN_PORT:-52069}:52069"
+      - "${TRELLIS2_PORT:-52070}:52070"
       - "${P3SAM_PORT:-5001}:5001"
+      - "${ARTICULATION_PORT:-52071}:52071"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     networks:
       - gpu-api-net
     restart: unless-stopped
+    # Only depend on always-on services.
+    # Profiled services (reconviagen, trellis2) may not be active;
+    # nginx uses runtime DNS resolution for them (see nginx.conf resolver).
     depends_on:
       - qwen-image-api
-      - reconviagen
       - p3sam
+      - articulation
 
   # ─────────────────────────────────────────────────────────────────────────────
   # Autoheal sidecar — restarts containers that become unhealthy
@@ -177,9 +195,11 @@ services:
     restart: unless-stopped
 
   # ─────────────────────────────────────────────────────────────────────────────
-  # 2. ReconViaGen — 3D Reconstruction from images
+  # 2a. ReconViaGen — 3D Reconstruction from images
+  #     Profile: reconviagen  (activate via COMPOSE_PROFILES)
   # ─────────────────────────────────────────────────────────────────────────────
   reconviagen:
+    profiles: ["reconviagen"]
     build:
       context: ./ReconViaGen
       dockerfile: Dockerfile
@@ -227,6 +247,66 @@ services:
       timeout: 10s
       retries: 3
       start_period: 120s
+
+    labels:
+      autoheal: "true"
+
+    shm_size: "8gb"
+    networks:
+      - gpu-api-net
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # 2b. TRELLIS.2 — 3D Reconstruction from images (alternative to ReconViaGen)
+  #     Profile: trellis2  (activate via COMPOSE_PROFILES)
+  #
+  #     Build context: ./TRELLIS.2 (symlink, copy, or set TRELLIS2_BUILD_CONTEXT)
+  #     Port: 52070  |  VRAM: ~40 GB @ 1024³ resolution
+  # ─────────────────────────────────────────────────────────────────────────────
+  trellis2:
+    profiles: ["trellis2"]
+    build:
+      context: ${TRELLIS2_BUILD_CONTEXT:-./TRELLIS.2}
+      dockerfile: Dockerfile
+      args:
+        TORCH_CUDA_ARCH_LIST: "${TORCH_CUDA_ARCH_LIST:-8.0;8.6;8.9;9.0;10.0;12.0}"
+        MAX_JOBS: "${MAX_JOBS:-4}"
+        http_proxy: "${HTTP_PROXY:-http://proxy.intra:80}"
+        https_proxy: "${HTTPS_PROXY:-http://proxy.intra:80}"
+        no_proxy: "localhost,127.0.0.1"
+
+    container_name: trellis2-api
+
+    # Ports are NOT exposed to host — traffic goes through nginx.
+    # Uncomment below for direct debug access:
+    # ports:
+    #   - "127.0.0.1:52070:52070"
+
+    volumes:
+      - ${HF_CACHE_HOST_PATH}:/app/hf_cache:rw
+      - ./logs/trellis2:/app/logs
+
+    environment:
+      - SPCONV_ALGO=native
+      - HF_HOME=/app/hf_cache
+      - TRANSFORMERS_CACHE=/app/hf_cache
+      - HUGGINGFACE_HUB_CACHE=/app/hf_cache
+      - HF_TOKEN=${HF_TOKEN:-}
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${TRELLIS2_GPU_ID:-1}"]
+              capabilities: [gpu]
+
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:52070/health || exit 1"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 300s    # TRELLIS.2 model loading is slow (~15 GB weights)
 
     labels:
       autoheal: "true"
@@ -293,6 +373,48 @@ services:
       autoheal: "true"
 
     shm_size: "8gb"
+    networks:
+      - gpu-api-net
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # 4. Articulation — GLB → USD articulation pipeline (CPU-only)
+  #
+  #     Build context: ./articulation-service (vendored copy of the repo)
+  #     Override via ARTICULATION_BUILD_CONTEXT in .env if source lives elsewhere.
+  #     Port: 52071  |  No GPU required.
+  # ─────────────────────────────────────────────────────────────────────────────
+  articulation:
+    build:
+      context: ${ARTICULATION_BUILD_CONTEXT:-./articulation-service}
+      dockerfile: Dockerfile
+      args:
+        http_proxy: "${HTTP_PROXY:-http://proxy.intra:80}"
+        https_proxy: "${HTTPS_PROXY:-http://proxy.intra:80}"
+        no_proxy: "localhost,127.0.0.1"
+
+    container_name: articulation-api
+
+    # Ports are NOT exposed to host — traffic goes through nginx.
+    # Uncomment below for direct debug access:
+    # ports:
+    #   - "127.0.0.1:52071:52071"
+
+    volumes:
+      - ${ARTICULATION_OUTPUT_PATH:-./articulation/outputs}:/app/outputs:rw
+      - ${ARTICULATION_UPLOAD_PATH:-./articulation/uploads}:/app/uploads:rw
+      - ./logs/articulation:/app/logs
+
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:52071/api/health', timeout=5)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+    labels:
+      autoheal: "true"
+
     networks:
       - gpu-api-net
     restart: unless-stopped
