@@ -205,7 +205,10 @@ class USDBuilder:
             st_reader_path = f"{material_path}/stReader"
             st_reader = UsdShade.Shader.Define(stage, st_reader_path)
             st_reader.CreateIdAttr("UsdPrimvarReader_float2")
-            st_reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("st")
+            # OpenUSD's ShaderPropertyTypeConformanceChecker (and `usdchecker --arkit`) require
+            # UsdPrimvarReader_float2.inputs:varname to be `string`, not `token`. Using Token
+            # produces a single repeated failed check on every Material in the asset.
+            st_reader.CreateInput("varname", Sdf.ValueTypeNames.String).Set("st")
             st_output = st_reader.CreateOutput("result", Sdf.ValueTypeNames.Float2)
             st_reader_cache['reader'] = st_reader
             st_reader_cache['output'] = st_output
@@ -405,26 +408,103 @@ class USDBuilder:
                 UsdShade.MaterialBindingAPI(mesh_prim).Bind(material)
                 print(f"✅ Bound material {material_name} to Mesh {mesh_path}")
 
+        # SimReady-Foundation compliance pre-clean:
+        #   VG.019 (mesh-zero-area-faces): drop degenerate triangles (any two indices equal,
+        #          or face whose 3 vertices are colinear -> zero area). USD validator flags
+        #          these as performance issues; physics colliders also reject them.
+        vertices_np = np.asarray(vertices, dtype=np.float64)
+        faces_np = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
+        # Drop triangles with duplicate indices
+        idx_unique = (faces_np[:, 0] != faces_np[:, 1]) & \
+                     (faces_np[:, 1] != faces_np[:, 2]) & \
+                     (faces_np[:, 0] != faces_np[:, 2])
+        # Drop triangles with zero area (vertices colinear)
+        v0 = vertices_np[faces_np[:, 0]]
+        v1 = vertices_np[faces_np[:, 1]]
+        v2 = vertices_np[faces_np[:, 2]]
+        cross = np.cross(v1 - v0, v2 - v0)
+        area2 = np.linalg.norm(cross, axis=1)
+        nonzero_area = area2 > 1e-12
+        keep_faces = idx_unique & nonzero_area
+        if not keep_faces.all():
+            faces_np = faces_np[keep_faces]
+            logger.info(f"[SimReady VG.019] dropped {int((~keep_faces).sum())} degenerate/zero-area faces "
+                        f"from '{safe_name}' ({len(faces) - len(faces_np)} of {len(faces)})")
+
+        # SimReady VG.018 (usdgeom-mesh-unused-topology): mesh topology must have no
+        # unused vertices. After dropping degenerate faces (and any time the source
+        # geometry has orphan verts), compact the vertex list and remap face indices.
+        used_verts = np.unique(faces_np.flatten())
+        n_orig_verts = len(vertices_np)
+        if len(used_verts) < n_orig_verts:
+            # Build old->new index map; verts not in used_verts get -1 (won't be referenced)
+            remap = np.full(n_orig_verts, -1, dtype=np.int64)
+            remap[used_verts] = np.arange(len(used_verts))
+            vertices_np = vertices_np[used_verts]
+            faces_np = remap[faces_np]
+            # Also remap normals & uv_coords if present (so they stay in sync per-vertex)
+            if normals is not None:
+                normals = np.asarray(normals, dtype=np.float64)[used_verts]
+            if uv_coords is not None and len(uv_coords) > 0:
+                uv_coords = np.asarray(uv_coords)[used_verts]
+            logger.info(f"[SimReady VG.018] removed {int(n_orig_verts - len(used_verts))} unused "
+                        f"vertices from '{safe_name}' ({n_orig_verts}->{len(used_verts)})")
+
         # Set vertex positions - convert numpy to native Python floats
         points = Vt.Vec3fArray([
             Gf.Vec3f(float(v[0]), float(v[1]), float(v[2]))
-            for v in vertices
+            for v in vertices_np
         ])
         mesh.CreatePointsAttr(points)
 
         # Set face vertex counts (all triangles = 3)
-        face_vertex_counts = Vt.IntArray([3] * len(faces))
+        face_vertex_counts = Vt.IntArray([3] * len(faces_np))
         mesh.CreateFaceVertexCountsAttr(face_vertex_counts)
 
         # Set face vertex indices (flattened)
-        face_vertex_indices = Vt.IntArray([int(i) for i in faces.flatten()])
+        face_vertex_indices = Vt.IntArray([int(i) for i in faces_np.flatten()])
         mesh.CreateFaceVertexIndicesAttr(face_vertex_indices)
 
-        # Set normals if provided - convert numpy to native Python floats
-        if normals is not None:
+        # SimReady VG.002 (usdgeom-extent): set computed extent for boundable geometry.
+        # OpenUSD validator FAILS this rule when extent is missing. Validator suggestion is
+        # _compute_extents — we do it inline at author-time so downstream consumers don't
+        # need to recompute.
+        bmin = vertices_np.min(axis=0)
+        bmax = vertices_np.max(axis=0)
+        extent_arr = Vt.Vec3fArray([
+            Gf.Vec3f(float(bmin[0]), float(bmin[1]), float(bmin[2])),
+            Gf.Vec3f(float(bmax[0]), float(bmax[1]), float(bmax[2])),
+        ])
+        mesh.CreateExtentAttr(extent_arr)
+
+        # Set normals - SimReady VG.028 (mesh-normals-must-be-valid) forbids zero-length
+        # normals. If caller didn't pass normals, or any are degenerate, recompute from
+        # face geometry.
+        normals_np = np.asarray(normals, dtype=np.float64) if normals is not None else None
+        if normals_np is not None:
+            norms = np.linalg.norm(normals_np, axis=1)
+            if (norms < 1e-9).any():
+                logger.info(f"[SimReady VG.028] regenerating normals for '{safe_name}' "
+                            f"({int((norms < 1e-9).sum())} zero-length detected)")
+                normals_np = None  # fall through to recompute
+        if normals_np is None and len(vertices_np) > 0:
+            # Compute per-vertex normals as area-weighted face-normal averages
+            normals_np = np.zeros_like(vertices_np)
+            v0 = vertices_np[faces_np[:, 0]]
+            v1 = vertices_np[faces_np[:, 1]]
+            v2 = vertices_np[faces_np[:, 2]]
+            fn = np.cross(v1 - v0, v2 - v0)  # area-weighted
+            for tri, n in zip(faces_np, fn):
+                normals_np[tri[0]] += n
+                normals_np[tri[1]] += n
+                normals_np[tri[2]] += n
+            mags = np.linalg.norm(normals_np, axis=1, keepdims=True)
+            mags[mags < 1e-12] = 1.0  # avoid div-by-zero, leaves orphan verts with non-normalized but non-zero normals
+            normals_np = normals_np / mags
+        if normals_np is not None:
             normal_array = Vt.Vec3fArray([
                 Gf.Vec3f(float(n[0]), float(n[1]), float(n[2]))
-                for n in normals
+                for n in normals_np
             ])
             mesh.CreateNormalsAttr(normal_array)
             mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
@@ -436,22 +516,47 @@ class USDBuilder:
             print(f"  UV range - U: [{uv_coords[:, 0].min():.4f}, {uv_coords[:, 0].max():.4f}]")
             print(f"  UV range - V: [{uv_coords[:, 1].min():.4f}, {uv_coords[:, 1].max():.4f}]")
 
-            uv_array = Vt.Vec2fArray([
-                Gf.Vec2f(float(uv[0]), float(uv[1]))
-                for uv in uv_coords
-            ])
-            # Create primvar for UV coordinates (st) - required for texture mapping
+            # SimReady VG.009 (usdgeom-mesh-primvar-indexing): deduplicate UVs and use
+            # indexed primvars when there are repeated values. Saves memory and silences
+            # the validator's performance warning.
+            uv_np = np.asarray(uv_coords, dtype=np.float32).reshape(-1, 2)
+            # Quantize to 6 decimal places for stable dedup; UV precision beyond that is
+            # noise for texture sampling.
+            uv_quant = np.round(uv_np * 1_000_000).astype(np.int64)
+            # numpy.unique returns inverse map = indices
+            unique_uv_q, inverse = np.unique(uv_quant, axis=0, return_inverse=True)
+            use_indexed = len(unique_uv_q) < len(uv_np) * 0.9  # only index if >=10% savings
             prim = mesh.GetPrim()
-
-            # In USD, primvars are special attributes with specific naming conventions
-            # We create "primvars:st" which is the standard way to store texture coordinates
             try:
-                st_attr = prim.CreateAttribute("primvars:st", Sdf.ValueTypeNames.TexCoord2fArray, False)
-                st_attr.Set(uv_array)
-                # Set primvar-specific metadata for proper interpolation
-                st_attr.SetMetadata("interpolation", UsdGeom.Tokens.vertex)
-                # Note: role metadata is optional, the primvar name "primvars:st" is sufficient
-                print(f"✅ Added UV primvar (primvars:st) to mesh '{safe_name}'")
+                st_attr = prim.CreateAttribute(
+                    "primvars:st", Sdf.ValueTypeNames.TexCoord2fArray, False
+                )
+                if use_indexed:
+                    # Build dedup-table from quantized -> first original value (preserves precision)
+                    seen_first = {}
+                    for idx, q in enumerate(map(tuple, uv_quant.tolist())):
+                        if q not in seen_first:
+                            seen_first[q] = idx
+                    table = np.empty((len(unique_uv_q), 2), dtype=np.float32)
+                    for j, q in enumerate(map(tuple, unique_uv_q.tolist())):
+                        table[j] = uv_np[seen_first[q]]
+                    uv_unique_arr = Vt.Vec2fArray([Gf.Vec2f(float(u[0]), float(u[1])) for u in table])
+                    st_attr.Set(uv_unique_arr)
+                    # Set primvars:st:indices for indexed primvar
+                    indices_attr = prim.CreateAttribute(
+                        "primvars:st:indices", Sdf.ValueTypeNames.IntArray, False
+                    )
+                    indices_attr.Set(Vt.IntArray([int(i) for i in inverse.tolist()]))
+                    st_attr.SetMetadata("interpolation", UsdGeom.Tokens.vertex)
+                    print(f"✅ Added INDEXED UV primvar to '{safe_name}': "
+                          f"{len(unique_uv_q)}/{len(uv_np)} unique "
+                          f"({100*(1-len(unique_uv_q)/len(uv_np)):.0f}% saved)")
+                else:
+                    # Indexing wouldn't save enough; use flat array (still validator-acceptable)
+                    uv_array = Vt.Vec2fArray([Gf.Vec2f(float(uv[0]), float(uv[1])) for uv in uv_np])
+                    st_attr.Set(uv_array)
+                    st_attr.SetMetadata("interpolation", UsdGeom.Tokens.vertex)
+                    print(f"✅ Added UV primvar (primvars:st) to mesh '{safe_name}' (flat, no dedup benefit)")
             except Exception as e:
                 logger.warning(f"Could not create UV primvar for {safe_name}: {e}")
                 print(f"[WARNING] Failed to create UV primvar: {e}")
@@ -492,7 +597,8 @@ class USDBuilder:
         mesh_data: Dict[str, Dict[str, Any]],
         part_info: List[Dict[str, Any]],
         embed_textures: bool = False,
-        texture_files_dir: str = None
+        texture_files_dir: str = None,
+        target_platform: str = "isaac",
     ) -> Tuple[Usd.Stage, Dict[str, str]]:
         """
         Build a complete USD stage from parsed mesh data.
@@ -511,13 +617,16 @@ class USDBuilder:
         Returns:
             Tuple of (stage, part_id_to_path mapping)
         """
-        # Create stage with Z-up axis (Isaac Sim convention)
-        stage = self.create_stage(filename, model_name, up_axis="Z")
+        # Stage convention depends on target platform:
+        #   isaac  → Z-up + PhysicsScene  (Isaac Sim / Omniverse native)
+        #   arkit  → Y-up, no PhysicsScene (iOS AR Quick Look)
+        up_axis = "Y" if target_platform == "arkit" else "Z"
+        stage = self.create_stage(filename, model_name, up_axis=up_axis)
         root_prim = stage.GetDefaultPrim()
         root_path = str(root_prim.GetPath())
 
-        # Add physics scene
-        self.add_physics_scene(stage)
+        if target_platform != "arkit":
+            self.add_physics_scene(stage)
 
         # Track part paths
         part_paths = {}
@@ -534,17 +643,20 @@ class USDBuilder:
             # Extract material info from mesh data
             material_info = data.get('material')
 
-            # Transform from Y-up (GLB) to Z-up (USD/Isaac Sim)
-            # Rotation 90 deg around X: x' = x, y' = -z, z' = y
+            # Axis convention: GLB is Y-up natively. Isaac wants Z-up so we
+            # rotate +90° around X (x, y, z) → (x, -z, y). ARKit is Y-up so we
+            # leave the mesh data untouched.
             import numpy as np
             verts = data['vertices']
-            verts_zup = np.column_stack([verts[:, 0], -verts[:, 2], verts[:, 1]])
-
             normals_data = data.get('normals')
-            if normals_data is not None:
-                normals_data = np.column_stack(
-                    [normals_data[:, 0], -normals_data[:, 2], normals_data[:, 1]]
-                )
+            if target_platform == "arkit":
+                verts_zup = verts
+            else:
+                verts_zup = np.column_stack([verts[:, 0], -verts[:, 2], verts[:, 1]])
+                if normals_data is not None:
+                    normals_data = np.column_stack(
+                        [normals_data[:, 0], -normals_data[:, 2], normals_data[:, 1]]
+                    )
 
             # Add the mesh
             prim_path, material_path = self.add_mesh_prim(
